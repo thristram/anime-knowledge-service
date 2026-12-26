@@ -1,0 +1,392 @@
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
+use tower_http::cors::CorsLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+use utoipa::OpenApi;
+
+use crate::config::SnapshotSourceMode;
+use crate::error::{AksError, AksResult};
+use crate::mcp::{handle_mcp_http, McpRequest};
+use crate::models::{
+    ApiEnvelope, BatchSubjectsRequest, BatchSubjectsResponse, Character, Episode, EpisodesResponse,
+    HealthResponse, IngestStatusResponse, IngestTriggerRequest, IngestTriggerResponse, Person,
+    ProposeWorksRequest, ProposeWorksResponse, ReadyResponse, ResolveExternalRequest,
+    ResolveExternalResponse, SearchRequest, SearchResponse, StatusResponse, Subject,
+    SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest, UpsertMappingResponse, Work,
+};
+use crate::service::AksService;
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Anime Knowledge Service API",
+        version = "0.1.0",
+        description = "Standalone deterministic anime knowledge base, cross-source ID mapper, and provider proxy."
+    ),
+    paths(
+        health,
+        ready,
+        status,
+        search,
+        get_work,
+        propose_works,
+        get_subject,
+        batch_subjects,
+        get_subject_episodes,
+        upsert_subject_mapping,
+        sync_subject,
+        get_episode,
+        get_person,
+        get_character,
+        resolve_external,
+        ingest_status,
+        ingest_trigger,
+    )
+)]
+pub struct ApiDoc;
+
+pub fn build_router(service: Arc<AksService>) -> Router {
+    let auth_token = service.config.auth_token.clone();
+    let max_body = service.config.max_body_bytes;
+
+    let v1_routes = Router::new()
+        .route("/status", get(status))
+        .route("/search", post(search))
+        .route("/works/{work_id}", get(get_work))
+        .route("/works/propose", post(propose_works))
+        .route("/subjects/batch", post(batch_subjects))
+        .route("/subjects/{subject_id}", get(get_subject))
+        .route("/subjects/{subject_id}/episodes", get(get_subject_episodes))
+        .route(
+            "/subjects/{subject_id}/mappings",
+            put(upsert_subject_mapping),
+        )
+        .route("/subjects/{subject_id}/sync", post(sync_subject))
+        .route("/episodes/{episode_id}", get(get_episode))
+        .route("/people/{person_id}", get(get_person))
+        .route("/characters/{character_id}", get(get_character))
+        .route("/resolve/external", post(resolve_external))
+        .route("/admin/ingest/status", get(ingest_status))
+        .route("/admin/ingest/trigger", post(ingest_trigger))
+        .layer(middleware::from_fn_with_state(
+            auth_token.clone(),
+            bearer_auth,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/openapi.json", get(openapi_json))
+        .route("/mcp", post(mcp_http_handler))
+        .nest("/v1", v1_routes)
+        .layer(RequestBodyLimitLayer::new(max_body))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(service)
+}
+
+async fn bearer_auth(State(expected): State<Option<String>>, req: Request, next: Next) -> Response {
+    if let Some(token) = expected.as_deref() {
+        let supplied = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+            .unwrap_or("");
+        let ok = supplied.len() == token.len()
+            && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()));
+        if !ok {
+            return AksError::Unauthorized("Missing or invalid bearer token".to_string())
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+async fn mcp_http_handler(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<McpRequest>,
+) -> impl IntoResponse {
+    let resp = handle_mcp_http(&service, req).await;
+    match resp {
+        Some(value) => (StatusCode::OK, Json(value)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/health", responses((status = 200, body = HealthResponse)))]
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        service: "anime-knowledge-service".to_string(),
+    })
+}
+
+#[utoipa::path(get, path = "/ready", responses((status = 200, body = ReadyResponse), (status = 503, body = ReadyResponse)))]
+async fn ready(State(service): State<Arc<AksService>>) -> (StatusCode, Json<ReadyResponse>) {
+    let r = service.ready().await;
+    let code = if r.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(r))
+}
+
+#[utoipa::path(get, path = "/v1/status", responses((status = 200, body = StatusResponse)))]
+async fn status(State(service): State<Arc<AksService>>) -> AksResult<Json<StatusResponse>> {
+    Ok(Json(service.status().await?))
+}
+
+#[utoipa::path(post, path = "/v1/search", request_body = SearchRequest, responses((status = 200, body = ApiEnvelope<SearchResponse>)))]
+async fn search(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<SearchRequest>,
+) -> AksResult<Json<ApiEnvelope<SearchResponse>>> {
+    let (meta, data) = service.search(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(get, path = "/v1/works/{work_id}", responses((status = 200, body = ApiEnvelope<Work>)))]
+async fn get_work(
+    State(service): State<Arc<AksService>>,
+    Path(work_id): Path<String>,
+) -> AksResult<Json<ApiEnvelope<Work>>> {
+    let (meta, data) = service.get_work(&work_id).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/works/propose", request_body = ProposeWorksRequest, responses((status = 200, body = ApiEnvelope<ProposeWorksResponse>)))]
+async fn propose_works(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<ProposeWorksRequest>,
+) -> AksResult<Json<ApiEnvelope<ProposeWorksResponse>>> {
+    let (meta, data) = service.propose_works(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubjectQuery {
+    include: Option<String>,
+    refresh: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/subjects/{subject_id}", responses((status = 200, body = ApiEnvelope<Subject>)))]
+async fn get_subject(
+    State(service): State<Arc<AksService>>,
+    Path(subject_id): Path<String>,
+    Query(q): Query<SubjectQuery>,
+) -> AksResult<Json<ApiEnvelope<Subject>>> {
+    let includes = split_csv(q.include.as_deref());
+    let refresh = q.refresh.as_deref().unwrap_or("auto");
+    let (meta, data) = service.get_subject(&subject_id, &includes, refresh).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/subjects/batch", request_body = BatchSubjectsRequest, responses((status = 200, body = ApiEnvelope<BatchSubjectsResponse>)))]
+async fn batch_subjects(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<BatchSubjectsRequest>,
+) -> AksResult<Json<ApiEnvelope<BatchSubjectsResponse>>> {
+    let (meta, data) = service.batch_subjects(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EpisodesQuery {
+    types: Option<String>,
+    refresh: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/subjects/{subject_id}/episodes", responses((status = 200, body = ApiEnvelope<EpisodesResponse>)))]
+async fn get_subject_episodes(
+    State(service): State<Arc<AksService>>,
+    Path(subject_id): Path<String>,
+    Query(q): Query<EpisodesQuery>,
+) -> AksResult<Json<ApiEnvelope<EpisodesResponse>>> {
+    let types = split_csv(q.types.as_deref());
+    let refresh = q.refresh.as_deref().unwrap_or("auto");
+    let (meta, data) = service
+        .get_subject_episodes(&subject_id, &types, refresh)
+        .await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(put, path = "/v1/subjects/{subject_id}/mappings", request_body = UpsertMappingRequest, responses((status = 200, body = ApiEnvelope<UpsertMappingResponse>)))]
+async fn upsert_subject_mapping(
+    State(service): State<Arc<AksService>>,
+    Path(subject_id): Path<String>,
+    Json(req): Json<UpsertMappingRequest>,
+) -> AksResult<Json<ApiEnvelope<UpsertMappingResponse>>> {
+    let (meta, data) = service.upsert_subject_mapping(&subject_id, &req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/subjects/{subject_id}/sync", request_body = SyncSubjectRequest, responses((status = 200, body = ApiEnvelope<SyncSubjectResponse>)))]
+async fn sync_subject(
+    State(service): State<Arc<AksService>>,
+    Path(subject_id): Path<String>,
+    body: Option<Json<SyncSubjectRequest>>,
+) -> AksResult<Json<ApiEnvelope<SyncSubjectResponse>>> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (meta, data) = service.sync_subject(&subject_id, &req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(get, path = "/v1/episodes/{episode_id}", responses((status = 200, body = ApiEnvelope<Episode>)))]
+async fn get_episode(
+    State(service): State<Arc<AksService>>,
+    Path(episode_id): Path<String>,
+) -> AksResult<Json<ApiEnvelope<Episode>>> {
+    let (meta, data) = service.get_episode(&episode_id).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonQuery {
+    include: Option<String>,
+    media_types: Option<String>,
+    roles: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/people/{person_id}", responses((status = 200, body = ApiEnvelope<Person>)))]
+async fn get_person(
+    State(service): State<Arc<AksService>>,
+    Path(person_id): Path<String>,
+    Query(q): Query<PersonQuery>,
+) -> AksResult<Json<ApiEnvelope<Person>>> {
+    let includes = split_csv(q.include.as_deref());
+    let media_types = split_csv(q.media_types.as_deref());
+    let roles = split_csv(q.roles.as_deref());
+    let (meta, data) = service
+        .get_person(
+            &person_id,
+            &includes,
+            &media_types,
+            &roles,
+            q.limit.unwrap_or(20),
+            q.cursor.as_deref(),
+        )
+        .await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CharacterQuery {
+    include: Option<String>,
+    media_types: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/characters/{character_id}", responses((status = 200, body = ApiEnvelope<Character>)))]
+async fn get_character(
+    State(service): State<Arc<AksService>>,
+    Path(character_id): Path<String>,
+    Query(q): Query<CharacterQuery>,
+) -> AksResult<Json<ApiEnvelope<Character>>> {
+    let includes = split_csv(q.include.as_deref());
+    let media_types = split_csv(q.media_types.as_deref());
+    let (meta, data) = service
+        .get_character(
+            &character_id,
+            &includes,
+            &media_types,
+            q.limit.unwrap_or(20),
+            q.cursor.as_deref(),
+        )
+        .await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/resolve/external", request_body = ResolveExternalRequest, responses((status = 200, body = ApiEnvelope<ResolveExternalResponse>)))]
+async fn resolve_external(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<ResolveExternalRequest>,
+) -> AksResult<Json<ApiEnvelope<ResolveExternalResponse>>> {
+    let (meta, data) = service.resolve_external(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(get, path = "/v1/admin/ingest/status", responses((status = 200, body = IngestStatusResponse)))]
+async fn ingest_status(
+    State(service): State<Arc<AksService>>,
+) -> AksResult<Json<IngestStatusResponse>> {
+    Ok(Json(service.ingest_status().await?))
+}
+
+#[utoipa::path(post, path = "/v1/admin/ingest/trigger", request_body = IngestTriggerRequest, responses((status = 200, body = IngestTriggerResponse)))]
+async fn ingest_trigger(
+    State(service): State<Arc<AksService>>,
+    body: Option<Json<IngestTriggerRequest>>,
+) -> AksResult<Json<IngestTriggerResponse>> {
+    let req = body.map(|b| b.0).unwrap_or(IngestTriggerRequest {
+        target: "all".to_string(),
+        force: false,
+    });
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let snaps = service.snapshots.clone();
+    let upload_r2 = snaps.r2.is_some() && snaps.config.snapshot_source == SnapshotSourceMode::Local;
+    let target = req.target.clone();
+    let current_ver = snaps.active_version().await;
+
+    tokio::spawn(async move {
+        let res = match target.as_str() {
+            "r2" => snaps.sync_from_r2().await.map(|v| v.unwrap_or_default()),
+            "drop_folder" => snaps
+                .scan_drop_folder()
+                .await
+                .map(|v| v.unwrap_or_default()),
+            _ => {
+                if snaps.config.snapshot_source == SnapshotSourceMode::R2 {
+                    snaps.sync_from_r2().await.map(|v| v.unwrap_or_default())
+                } else {
+                    snaps
+                        .fetch_bangumi_and_activate(upload_r2)
+                        .await
+                        .map(|(db, _)| db.version.clone())
+                }
+            }
+        };
+        if let Err(err) = res {
+            tracing::error!(job_id = %job_id, "Triggered ingest failed: {err}");
+        }
+    });
+
+    Ok(Json(IngestTriggerResponse {
+        job_id: uuid::Uuid::new_v4().to_string(),
+        status: "STARTED".to_string(),
+        latest_version: current_ver,
+    }))
+}
+
+fn split_csv(val: Option<&str>) -> Vec<String> {
+    val.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}

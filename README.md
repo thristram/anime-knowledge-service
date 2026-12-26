@@ -1,0 +1,101 @@
+# Anime Knowledge Service (AKS)
+
+A standalone, **zero-LLM**, single-binary Rust service that acts as the canonical knowledge base and external-connector hub for anime, manga, games, music, live-action works, people/studios, and characters.
+
+Consumers (`AnimeHostService`, `AnimeReactDownloadHelper`, `kita-platform`, Resolution Agents, and external AI agents via MCP) speak **only AKS IDs** (`aks_work_*`, `aks_subj_*`, `aks_ep_*`, `aks_person_*`, `aks_char_*`). Every external connector (Bangumi Archive, Bangumi Online API, TMDB, Jikan/MAL, Fribb community lists) lives inside AKS.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph External["External Data Sources"]
+    BGM_ARC["Bangumi Archive (GitHub Releases)"]
+    FRIBB["Fribb / anime-lists"]
+    BGM_API["Bangumi API (v0 / next p1)"]
+    TMDB_API["TMDB API v3"]
+    JIKAN_API["Jikan v4 (MAL)"]
+  end
+
+  subgraph AKS["Anime Knowledge Service (Rust / Axum / Dual SQLite)"]
+    SCHED["Ingest & R2 Snapshot Manager"]
+    PROXY["Live Provider Proxy\n(Rate Limit / Neg Cache / Circuit Breaker)"]
+    CORE["Canonical Domain Engine"]
+    ARC[("archive_<ver>.db (Read-Only)\nFTS5 + name_lookup + Full Graph")]
+    REG[("registry.db (WAL / RegistryStore)\nExternal Refs / MANUAL_PINNED / Live Cache")]
+    REST["REST API + OpenAPI 3.1 (/v1/*)"]
+    MCP["Read-Only MCP (stdio & POST /mcp)"]
+  end
+
+  R2[("Cloudflare R2\n(zstd SQLite snapshots)")]
+
+  BGM_ARC --> SCHED
+  FRIBB --> SCHED
+  SCHED --> ARC
+  SCHED <--> R2
+  BGM_API <--> PROXY
+  TMDB_API <--> PROXY
+  JIKAN_API <--> PROXY
+  PROXY <--> REG
+  CORE <--> ARC
+  CORE <--> REG
+  CORE <--> PROXY
+  REST --> CORE
+  MCP --> CORE
+```
+
+## Quickstart
+
+### 1. Local Binary
+
+```bash
+cp .env.example .env
+# Edit .env with TMDB_ACCESS_TOKEN and optional R2_* / BGM_ACCESS_TOKEN
+cargo build --release --locked
+
+# Build & activate a snapshot locally (or add --upload-r2 to push to Cloudflare R2)
+./target/release/aks ingest fetch-bangumi
+
+# Check active snapshot & capabilities
+./target/release/aks doctor
+
+# Start HTTP REST API (default http://127.0.0.1:4320)
+./target/release/aks serve
+```
+
+### 2. Docker Compose (NAS / Self-Hosted / Cloud)
+
+```bash
+cp .env.example .env
+# For NAS pulling pre-built R2 snapshots set:
+#   SNAPSHOT_SOURCE=r2
+#   SNAPSHOT_POLL_SECONDS=3600
+#   AKS_AUTH_TOKEN=<at-least-32-random-chars>
+docker compose up -d
+curl -fsS http://127.0.0.1:4320/ready
+```
+
+## CLI Subcommands
+
+| Command | Description |
+| --- | --- |
+| `aks serve` | Run the Axum REST API server, `/openapi.json`, and read-only HTTP `POST /mcp`. |
+| `aks mcp` | Run the read-only stdio JSON-RPC 2.0 MCP server (logs go to stderr). |
+| `aks ingest build --input <dir> [--mappings <fribb.json>] [--version <ver>] [--upload-r2]` | Build `archive.db` from a local Bangumi Archive directory and atomically activate it. |
+| `aks ingest fetch-bangumi [--upload-r2]` | Download latest `bangumi/Archive` release + `Fribb/anime-lists`, build `archive.db`, activate, and optionally push `.zst` to R2. |
+| `aks ingest sync-r2` | Fetch `manifest.json` from Cloudflare R2, download/verify/decompress if newer, and atomically swap. |
+| `aks doctor` | Print JSON status of the active snapshot, entity counts, and enabled providers. |
+
+## Documentation
+
+| Document | Purpose |
+| --- | --- |
+| [User Stories](docs/user-stories.md) | Personas, end-to-end flows, and the 《咒术回战》 walkthrough |
+| [Requirements](docs/requirements.md) | Functional (`FR-1`–`FR-8`) and non-functional requirements |
+| [Architecture](docs/architecture.md) | Dual SQLite design, retention rules, precedence, and degradation |
+| [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 9 MCP tools |
+| [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
+| [Cloudflare R2 Setup](docs/r2-setup.md) | Bucket, scoped token, GitHub secrets, verification, and rollback |
+| [Setup & Automation](docs/setup-and-automation.md) | GitHub Actions weekly sync, GHCR Docker builds, NAS & cloud deploy |
+| [ADR 0001](docs/adr/0001-standalone-rust-zero-llm.md) | Standalone Rust service with zero LLM dependency |
+| [ADR 0002](docs/adr/0002-dual-sqlite-and-r2-snapshots.md) | Dual SQLite + Cloudflare R2 snapshot distribution |
+| [ADR 0003](docs/adr/0003-opaque-deterministic-identity.md) | Opaque deterministic AKS IDs & legacy Host ID translation |

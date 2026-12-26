@@ -1,0 +1,12 @@
+pub mod api;
+pub mod bangumi;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod identity;
+pub mod ingest;
+pub mod mcp;
+pub mod models;
+pub mod providers;
+pub mod service;
+pub mod snapshot;

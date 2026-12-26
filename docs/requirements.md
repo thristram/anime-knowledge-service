@@ -1,0 +1,57 @@
+# Requirements
+
+## Functional Requirements
+
+### FR-1 — Opaque Deterministic Identity & Legacy Translation
+- Issue prefix-typed, URL-safe, opaque base32 IDs derived via UUIDv5 with a fixed namespace: `aks_work_*`, `aks_subj_*`, `aks_ep_*`, `aks_person_*`, `aks_char_*`.
+- Never expose raw provider integers as primary keys.
+- Provide `POST /v1/resolve/external` supporting `bangumi`, `tmdb`, `mal`, `anilist`, `anidb`, `mikanani`, `legacy_host_subject` (decode legacy obfuscation), and `legacy_host_episode` (invert historical Host `reverseNumericId` bug via encode).
+- Support `entity_redirects` so merged IDs transparently resolve to the surviving canonical ID with `meta.redirectedFrom` and `redirects` in batch responses.
+
+### FR-2 — Bangumi Archive Ingestion & Retention Policy
+- Ingest from either a local drop-folder (`imports/<version>/READY`), explicit CLI `--input`, or automatic download of the latest `bangumi/Archive` GitHub Release zip (using `GITHUB_TOKEN` when present) plus `Fribb/anime-lists`.
+- Retain **100%** of `subjects` across all 5 media types (`BOOK`, `ANIME`, `MUSIC`, `GAME`, `REAL`), normalized metadata, top 20 tags, parsed infobox fields/aliases, and summary capped at 2,000 chars. Do not store raw `infobox` wiki text or `score_details`.
+- Retain **100%** of `episodes` belonging to `ANIME` (`type=2`) and `REAL` (`type=6`); skip `MUSIC` (`type=3`) CD tracks and book chapters.
+- Retain **100%** of `persons`, `characters`, and all available relation edge tables (`subject_relations`, `subject_persons`, `subject_characters`, and optional `person_characters`) with bidirectional indexes.
+- Decode Bangumi numeric codes using deterministic code tables; represent unknown codes as `UNKNOWN_<code>`.
+
+### FR-3 — Dual SQLite Storage & Multi-Language Search
+- Store immutable archive data in `archive.db` (read-only, `PRAGMA query_only = ON`, `mmap_size`, `quick_check` smoke test before activation).
+- Store mutable state in `registry.db` (WAL mode) behind the async `RegistryStore` trait so Postgres can be swapped in without domain changes.
+- Support normalized search across original, Chinese, English titles, and aliases:
+  - Queries `< 3` characters use exact/prefix B-tree `name_lookup` index (ensuring short CJK queries work).
+  - Queries `≥ 3` characters combine `name_lookup` exact/prefix boosts with SQLite FTS5 `trigram` substring search.
+
+### FR-4 — Snapshot Distribution (Local + Cloudflare R2)
+- Build into a staging path, verify integrity and non-empty FTS5 index, then atomically replace `active.json` via rename and swap the in-memory `Arc<RwLock<Option<Arc<ArchiveDb>>>>`.
+- Support Cloudflare R2 (`SNAPSHOT_SOURCE=r2` or `--upload-r2`) via AWS SigV4 (`PUT`, `GET`, `HEAD`): compress with `zstd`, publish SHA256-verified `snapshots/<version>/archive.db.zst` and `manifest.json`.
+- Reject corrupt downloads on SHA256 mismatch without interrupting the active snapshot.
+
+### FR-5 — Live Provider Proxies & 3-Tier Cross-Source Matcher
+- Support Bangumi API (`v0` + `next.bgm.tv/p1` image fallback), TMDB API v3, and Jikan v4 (MAL) with per-provider rate limiting, request timeouts, negative caching, and circuit breakers.
+- On `fallback=live` or `refresh=auto|live`, cache live images/episodes/subjects into `registry.db` and assign deterministic `aks_*` IDs immediately.
+- Match external IDs via 3 tiers: (1) `community_mappings` (`Fribb/anime-lists`), (2) API scoring + Bangumi `PREQUEL` chain traversal for TMDB `seasonNumber`/`episodeOffset`, (3) `MANUAL_PINNED` overrides.
+- Enforce merge precedence: `MANUAL_PINNED` > `REJECTED` > `AUTO_VERIFIED` > `CANDIDATE`. Never overwrite `MANUAL_PINNED` or re-add `REJECTED` auto-matches.
+
+### FR-6 — Standardized REST API & OpenAPI 3.1
+- Wrap domain responses in `ApiEnvelope<T> { meta: { knowledgeVersion, freshness, redirectedFrom?, warnings[] }, data: T }`.
+- Expose full CRUD-read/search/batch/episodes/people/characters/resolve/mapping/sync/work-propose/ingest routes plus `/health`, `/ready`, and `/openapi.json` (OpenAPI 3.1).
+- Cap `POST /v1/subjects/batch` at 200 IDs and paginate person credits, voiced characters, and character appearances.
+
+### FR-7 — Read-Only MCP Server
+- Expose 9 strictly read-only tools over both stdio JSON-RPC 2.0 (`aks mcp`) and HTTP (`POST /mcp`).
+- Never expose write/admin endpoints, external API keys, or raw filesystem paths through MCP.
+- Always include `knowledgeVersion` and explicit `personCharactersAvailable` capability flags.
+
+### FR-8 — Conservative Work Proposal
+- `POST /v1/works/propose` traverses strong anime-only relations (`PREQUEL`, `SEQUEL`, `SUMMARY`, `FULL_STORY`, `SIDE_STORY`, `MAIN_STORY`, `ALTERNATIVE_VERSION`) up to `maxDepth <= 2` (capped at 30 members).
+- Exclude non-anime media types, `ADAPTATION`, `SAME_SETTING`, and unrelated entries; always mark `reviewRequired: true`.
+
+## Non-Functional Requirements
+
+- **Zero LLM dependency**: No local model runtime, Ollama, or LLM API calls required for startup, `/ready`, or any endpoint.
+- **Portability**: Single Rust binary (`x86_64` and `arm64`) with bundled SQLite + FTS5.
+- **Security**: All provider secrets come from environment variables. Binding outside loopback requires `AKS_AUTH_TOKEN` (≥ 32 chars) checked with constant-time comparison on all `/v1/*` routes. Container runs as non-root user `aks` (`uid 1000`).
+- **Performance & footprint**: Read queries target low single-digit millisecond latency against local SQLite with OS page cache; container memory stays minimal without keeping full JSONL datasets in RAM.
+- **Resilience**: Upstream outages fail open to local snapshot data with warnings. Failed ingests record `FAILED` in `ingest_history` and leave the active snapshot untouched.
+- **Observability**: Structured `tracing` logs (stderr in `mcp` mode to keep stdio framing clean), `/health`, `/ready`, `/v1/status`, and `/v1/admin/ingest/status`.

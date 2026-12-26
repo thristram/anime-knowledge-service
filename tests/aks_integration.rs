@@ -1,0 +1,672 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, Request, StatusCode};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use anime_knowledge_service::api::build_router;
+use anime_knowledge_service::config::{AppConfig, ProviderConfig, R2Config, SnapshotSourceMode};
+use anime_knowledge_service::db::registry::{RegistryStore, SqliteRegistryStore};
+use anime_knowledge_service::identity::{
+    aks_character_id_from_bgm, aks_episode_id_from_bgm, aks_person_id_from_bgm,
+    aks_subject_id_from_bgm, decode_legacy_bgm_id, encode_legacy_bgm_id,
+};
+use anime_knowledge_service::mcp::{handle_mcp_request, McpRequest};
+use anime_knowledge_service::service::AksService;
+use anime_knowledge_service::snapshot::manager::SnapshotManager;
+
+fn write_fixture_archive(dir: &Path) -> std::path::PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let subjects = [
+        json!({
+            "id": 294993, "type": 2, "platform": 1, "name": "呪術廻戦", "name_cn": "咒术回战",
+            "date": "2020-10-03", "eps": 24, "score": 7.8, "rank": 500, "nsfw": false,
+            "summary": "高中生虎杖悠仁吞下两面宿傩手指。",
+            "tags": [{"name": "热血", "count": 1000}, {"name": "MAPPA", "count": 800}],
+            "infobox": "{{Infobox animanga/TVAnime\n|中文名= 咒术回战\n|英文名= Jujutsu Kaisen\n|别名={\n[JJK]\n[JJK S1]\n}\n|官方网站= https://jujutsukaisen.jp/\n|片长= 24分钟\n}}"
+        }),
+        json!({
+            "id": 369304, "type": 2, "platform": 1, "name": "呪術廻戦 第2期", "name_cn": "咒术回战 第二季",
+            "date": "2023-07-06", "eps": 23, "score": 8.1, "rank": 300, "nsfw": false,
+            "summary": "怀玉・玉折与涩谷事变。",
+            "tags": [{"name": "热血", "count": 900}],
+            "infobox": "{{Infobox animanga/TVAnime\n|英文名= Jujutsu Kaisen Season 2\n}}"
+        }),
+        json!({
+            "id": 331752, "type": 2, "platform": 3, "name": "劇場版 呪術廻戦 0", "name_cn": "剧场版 咒术回战 0",
+            "date": "2021-12-24", "eps": 1, "score": 7.6, "nsfw": false,
+            "summary": "乙骨忧太的故事。",
+            "infobox": "{{Infobox animanga/Movie\n|英文名= Jujutsu Kaisen 0\n}}"
+        }),
+        json!({
+            "id": 900001, "type": 4, "platform": 4001, "name": "Jujutsu Kaisen Cursed Clash", "name_cn": "咒术回战 双华乱舞",
+            "date": "2024-02-01", "score": 5.5, "nsfw": false,
+            "summary": "Action game adaptation."
+        }),
+        json!({
+            "id": 900002, "type": 1, "platform": 1001, "name": "呪術廻戦", "name_cn": "咒术回战 漫画",
+            "date": "2018-03-05", "score": 7.5, "nsfw": false,
+            "summary": "Manga original."
+        }),
+        json!({
+            "id": 900003, "type": 3, "platform": 0, "name": "廻廻奇譚", "name_cn": "回回奇谭",
+            "date": "2020-12-23", "score": 8.5, "nsfw": false,
+            "summary": "Opening theme album."
+        }),
+    ];
+    fs::write(
+        dir.join("subject.jsonlines"),
+        subjects
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let episodes = [
+        json!({"id": 1001, "subject_id": 294993, "type": 0, "sort": 1, "ep": 1, "name": "両面宿儺", "name_cn": "两面宿傩", "airdate": "2020-10-03", "duration": "00:24:00"}),
+        json!({"id": 1002, "subject_id": 294993, "type": 1, "sort": 1, "name": "特別編", "name_cn": "特别篇", "airdate": "2020-11-01", "duration": "24分钟"}),
+        json!({"id": 2001, "subject_id": 369304, "type": 0, "sort": 25, "ep": 1, "name": "懐玉", "name_cn": "怀玉", "airdate": "2023-07-06", "duration": "24分钟"}),
+        // Music CD track — MUST be skipped by ingest!
+        json!({"id": 9901, "subject_id": 900003, "type": 0, "sort": 1, "name": "Track 1 廻廻奇譚", "duration": "03:40"}),
+    ];
+    fs::write(
+        dir.join("episode.jsonlines"),
+        episodes
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let persons = [
+        json!({"id": 5001, "type": 1, "name": "榎木淳弥", "career": ["seiyu"], "infobox": "|中文名= 榎木淳弥\n"}),
+        json!({"id": 5002, "type": 2, "name": "MAPPA", "career": ["producer"], "infobox": "|中文名= MAPPA\n"}),
+    ];
+    fs::write(
+        dir.join("person.jsonlines"),
+        persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let characters =
+        [json!({"id": 7001, "role": 1, "name": "虎杖悠仁", "infobox": "|中文名= 虎杖悠仁\n"})];
+    fs::write(
+        dir.join("character.jsonlines"),
+        characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_relations = [
+        json!({"subject_id": 294993, "related_subject_id": 369304, "relation_type": 3}), // SEQUEL
+        json!({"subject_id": 369304, "related_subject_id": 294993, "relation_type": 2}), // PREQUEL
+        json!({"subject_id": 294993, "related_subject_id": 331752, "relation_type": 6}), // SIDE_STORY
+        json!({"subject_id": 294993, "related_subject_id": 900002, "relation_type": 1}), // ADAPTATION (manga, must NOT join work)
+    ];
+    fs::write(
+        dir.join("subject-relations.jsonlines"),
+        subject_relations
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_persons = [
+        json!({"subject_id": 294993, "person_id": 5002, "position": 22}), // ANIMATION_STUDIO
+        json!({"subject_id": 294993, "person_id": 5001, "position": 19}), // credit on anime
+        json!({"subject_id": 900001, "person_id": 5001, "position": 4001}), // credit on game
+    ];
+    fs::write(
+        dir.join("subject-persons.jsonlines"),
+        subject_persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_characters = [json!({"subject_id": 294993, "character_id": 7001, "type": 1})];
+    fs::write(
+        dir.join("subject-characters.jsonlines"),
+        subject_characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let person_characters =
+        [json!({"person_id": 5001, "subject_id": 294993, "character_id": 7001, "summary": "Main"})];
+    fs::write(
+        dir.join("person-characters.jsonlines"),
+        person_characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let mappings_path = dir.join("anime-list-full.json");
+    fs::write(
+        &mappings_path,
+        json!([
+            {"bangumi_id": 294993, "mal_id": 40748, "anilist_id": 113415, "anidb_id": 15275, "themoviedb_id": 95479, "type": "TV"},
+            {"bangumi_id": 331752, "mal_id": 48561, "themoviedb_id": 810693, "type": "MOVIE"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    mappings_path
+}
+
+async fn spawn_mock_providers() -> (String, String, String) {
+    let app = Router::new()
+        .route(
+            "/v0/subjects/{id}",
+            get(|AxumPath(id): AxumPath<i64>| async move {
+                if id == 400602 {
+                    Json(json!({
+                        "id": 400602, "type": 2, "platform": "TV",
+                        "name": "葬送のフリーレン", "name_cn": "葬送的芙莉莲",
+                        "date": "2023-09-29", "total_episodes": 28,
+                        "rating": {"score": 8.9, "rank": 10},
+                        "images": {"small": "https://img/s.jpg", "common": "https://img/m.jpg", "large": "https://img/l.jpg"}
+                    }))
+                } else {
+                    Json(json!({
+                        "id": id, "type": 2, "platform": "TV",
+                        "name": "呪術廻戦", "name_cn": "咒术回战",
+                        "images": {"large": "https://img/jjk.jpg"}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/subjects/{id}",
+            get(|AxumPath(_id): AxumPath<i64>| async move {
+                Json(json!({ "images": { "large": "https://img/jjk-next.jpg" } }))
+            }),
+        )
+        .route(
+            "/v0/search/subjects",
+            post(|| async {
+                Json(json!({
+                    "data": [{
+                        "id": 400602, "type": 2, "platform": "TV",
+                        "name": "葬送のフリーレン", "name_cn": "葬送的芙莉莲",
+                        "date": "2023-09-29", "total_episodes": 28,
+                        "rating": {"score": 8.9},
+                        "images": {"large": "https://img/frieren.jpg"}
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v0/episodes",
+            get(|| async {
+                Json(json!({
+                    "data": [{
+                        "id": 555001, "type": 0, "sort": 1, "ep": 1,
+                        "name": "冒険の終わり", "name_cn": "冒险的终点",
+                        "airdate": "2023-09-29", "duration_seconds": 1680
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/search/tv",
+            get(|| async {
+                Json(json!({
+                    "results": [{
+                        "id": 95479, "original_name": "呪術廻戦", "name": "JUJUTSU KAISEN",
+                        "first_air_date": "2020-10-03"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/tv/{id}",
+            get(|AxumPath(id): AxumPath<i64>| async move {
+                Json(json!({
+                    "id": id, "original_name": "JUJUTSU KAISEN", "name": "JUJUTSU KAISEN",
+                    "first_air_date": "2020-10-03"
+                }))
+            }),
+        )
+        .route(
+            "/anime",
+            get(|| async {
+                Json(json!({
+                    "data": [{
+                        "mal_id": 51009, "title": "Jujutsu Kaisen 2nd Season",
+                        "title_japanese": "呪術廻戦 第2期",
+                        "aired": {"from": "2023-07-06T00:00:00+00:00"}
+                    }]
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    (base.clone(), base.clone(), base)
+}
+
+type R2Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+async fn spawn_mock_r2() -> String {
+    let store: R2Store = Arc::new(Mutex::new(HashMap::new()));
+    let app = Router::new()
+        .route(
+            "/{bucket}/{*key}",
+            put(|State(s): State<R2Store>, AxumPath((b, k)): AxumPath<(String, String)>, body: Body| async move {
+                let bytes = to_bytes(body, 50 * 1024 * 1024).await.unwrap().to_vec();
+                s.lock().unwrap().insert(format!("{b}/{k}"), bytes);
+                StatusCode::OK
+            })
+            .get(|State(s): State<R2Store>, AxumPath((b, k)): AxumPath<(String, String)>| async move {
+                match s.lock().unwrap().get(&format!("{b}/{k}")).cloned() {
+                    Some(bytes) => (StatusCode::OK, bytes),
+                    None => (StatusCode::NOT_FOUND, Vec::new()),
+                }
+            }),
+        )
+        .with_state(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn make_config(
+    data_root: &Path,
+    bgm_base: String,
+    tmdb_base: String,
+    jikan_base: String,
+    r2: Option<R2Config>,
+    auth: Option<String>,
+    mode: SnapshotSourceMode,
+) -> AppConfig {
+    AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        auth_token: auth,
+        data_root: data_root.to_path_buf(),
+        max_body_bytes: 2 * 1024 * 1024,
+        snapshot_source: mode,
+        snapshot_poll_seconds: 0,
+        bangumi_archive_release_url: String::new(),
+        fribb_anime_lists_url: String::new(),
+        r2,
+        providers: ProviderConfig {
+            bgm_api_base: bgm_base.clone(),
+            bgm_next_api_base: bgm_base,
+            bgm_access_token: None,
+            bgm_user_agent: "aks-test/0.1".to_string(),
+            tmdb_api_base: tmdb_base,
+            tmdb_access_token: Some("test-tmdb-token".to_string()),
+            jikan_api_base: jikan_base,
+            timeout_ms: 5000,
+            negative_cache_ttl_secs: 60,
+            live_cache_ttl_secs: 3600,
+            failure_threshold: 5,
+            open_seconds: 30,
+        },
+    }
+}
+
+async fn send_json(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+#[tokio::test]
+async fn full_m1_m2_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("fixture-archive");
+    let mappings_path = write_fixture_archive(&archive_dir);
+    let (bgm_base, tmdb_base, jikan_base) = spawn_mock_providers().await;
+    let r2_endpoint = spawn_mock_r2().await;
+
+    let r2_cfg = R2Config {
+        endpoint: r2_endpoint,
+        bucket: "aks-bucket".to_string(),
+        access_key_id: "test-ak".to_string(),
+        secret_access_key: "test-sk".to_string(),
+        prefix: "aks".to_string(),
+        region: "auto".to_string(),
+    };
+
+    let builder_root = tmp.path().join("builder-data");
+    let auth_token = "super-secret-test-token-32-chars-ok!".to_string();
+    let cfg = make_config(
+        &builder_root,
+        bgm_base.clone(),
+        tmdb_base.clone(),
+        jikan_base.clone(),
+        Some(r2_cfg.clone()),
+        Some(auth_token.clone()),
+        SnapshotSourceMode::Local,
+    );
+
+    let registry = Arc::new(SqliteRegistryStore::open(&cfg.registry_db_path()).unwrap());
+    let snaps = Arc::new(SnapshotManager::new(cfg.clone(), registry.clone()).unwrap());
+    snaps.initialize().await.unwrap();
+
+    // 1. Build snapshot and upload to mock R2
+    let (db, manifest) = snaps
+        .build_and_activate_local(&archive_dir, "2026-12-26", Some(&mappings_path), true)
+        .await
+        .unwrap();
+    assert_eq!(db.counts.subjects, 6);
+    // 3 anime episodes kept, 1 music CD track skipped!
+    assert_eq!(db.counts.episodes, 3);
+    assert_eq!(db.counts.persons, 2);
+    assert_eq!(db.counts.characters, 1);
+    assert!(db.person_characters_available);
+    assert_eq!(db.counts.community_mappings, 2);
+    assert!(manifest.is_some());
+
+    // 2. Boot a second fresh AKS node with SNAPSHOT_SOURCE=r2 and confirm hot pull
+    let r2_node_root = tmp.path().join("r2-node-data");
+    let r2_node_cfg = make_config(
+        &r2_node_root,
+        bgm_base,
+        tmdb_base,
+        jikan_base,
+        Some(r2_cfg),
+        Some(auth_token.clone()),
+        SnapshotSourceMode::R2,
+    );
+    let r2_reg = Arc::new(SqliteRegistryStore::open(&r2_node_cfg.registry_db_path()).unwrap());
+    let r2_snaps = Arc::new(SnapshotManager::new(r2_node_cfg.clone(), r2_reg.clone()).unwrap());
+    r2_snaps.initialize().await.unwrap();
+    assert_eq!(
+        r2_snaps.active_version().await.as_deref(),
+        Some("2026-12-26")
+    );
+
+    let service = Arc::new(AksService::new(r2_node_cfg, r2_snaps, r2_reg.clone()));
+    let app = build_router(service.clone());
+    let auth_hdr = format!("Bearer {auth_token}");
+
+    // 3. Health / Ready / OpenAPI / Auth enforcement
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ready_val) = send_json(
+        &app,
+        Request::builder()
+            .uri("/ready")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ready_val["ready"], true);
+    let (st, oapi) = send_json(
+        &app,
+        Request::builder()
+            .uri("/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(oapi["openapi"].as_str().unwrap().starts_with("3.1"));
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Short 2-char CJK search ("咒术") + >=3-char FTS5 search ("jujutsu") + live fallback ("Frieren")
+    let (st, s_short) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/search")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"query": "咒术", "entityTypes": ["SUBJECT"], "mediaTypes": ["ANIME"]})
+                    .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!s_short["data"]["results"].as_array().unwrap().is_empty());
+
+    let (st, s_live) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/search")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"query": "芙莉莲", "entityTypes": ["SUBJECT"], "fallback": "live"})
+                    .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_live["meta"]["freshness"], "LIVE_PROXY");
+    assert_eq!(
+        s_live["data"]["results"][0]["id"],
+        aks_subject_id_from_bgm(400602)
+    );
+
+    // 5. Person cross-media credits (ANIME + GAME) & voiced characters
+    let enoki_id = aks_person_id_from_bgm(5001);
+    let (st, p_val) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/v1/people/{enoki_id}?include=credits,voicedCharacters"
+            ))
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        p_val["data"]["capabilities"]["personCharactersAvailable"],
+        true
+    );
+    let media_types: Vec<&str> = p_val["data"]["credits"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["subject"]["mediaType"].as_str().unwrap())
+        .collect();
+    assert!(media_types.contains(&"ANIME"));
+    assert!(media_types.contains(&"GAME"));
+    assert_eq!(p_val["data"]["voicedCharacters"]["total"], 1);
+    assert_eq!(
+        p_val["data"]["voicedCharacters"]["items"][0]["character"]["id"],
+        aks_character_id_from_bgm(7001)
+    );
+
+    // 6. Legacy ID translation: Subject (decode) + Episode (encode inversion!)
+    let s1_legacy = encode_legacy_bgm_id(294993).unwrap();
+    let ep1_legacy_bugged = decode_legacy_bgm_id(1001).unwrap();
+    let (st, res_val) = send_json(
+        &app,
+        Request::builder().method("POST").uri("/v1/resolve/external")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({
+                "refs": [
+                    {"provider": "legacy_host_subject", "externalId": s1_legacy.to_string()},
+                    {"provider": "legacy_host_episode", "externalId": ep1_legacy_bugged.to_string()},
+                    {"provider": "mal", "externalId": "40748"}
+                ]
+            }).to_string())).unwrap(),
+    ).await;
+    assert_eq!(st, StatusCode::OK);
+    let resolved = res_val["data"]["resolved"].as_array().unwrap();
+    assert_eq!(resolved[0]["aksId"], aks_subject_id_from_bgm(294993));
+    assert_eq!(resolved[1]["aksId"], aks_episode_id_from_bgm(1001));
+    assert_eq!(resolved[2]["aksId"], aks_subject_id_from_bgm(294993));
+
+    // 7. MANUAL_PINNED precedence over community mapping + redirects in batch
+    let s2_id = aks_subject_id_from_bgm(369304);
+    let (st, pin_val) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/subjects/{s2_id}/mappings"))
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "provider": "tmdb", "entityType": "tv", "externalId": "95479",
+                    "seasonNumber": 2, "episodeOffset": 24, "status": "MANUAL_PINNED"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tmdb_ref = pin_val["data"]["externalRefs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["provider"] == "tmdb")
+        .unwrap();
+    assert_eq!(tmdb_ref["mappingStatus"], "MANUAL_PINNED");
+    assert_eq!(tmdb_ref["seasonNumber"], 2);
+    assert_eq!(tmdb_ref["episodeOffset"], 24);
+
+    // Redirect test
+    r2_reg
+        .add_redirect("aks_subj_oldredirecttest0000000", &s2_id, "merged")
+        .await
+        .unwrap();
+    let (st, batch_val) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/subjects/batch")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "ids": ["aks_subj_oldredirecttest0000000", "aks_subj_doesnotexist00000000"],
+                    "include": ["episodes"]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(batch_val["data"]["items"][&s2_id].is_object());
+    assert_eq!(
+        batch_val["data"]["redirects"]["aks_subj_oldredirecttest0000000"],
+        s2_id
+    );
+    assert_eq!(
+        batch_val["data"]["missing"][0],
+        "aks_subj_doesnotexist00000000"
+    );
+
+    // 8. Work proposal keeps ANIME members and excludes manga adaptation
+    let s1_id = aks_subject_id_from_bgm(294993);
+    let (st, wp) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/works/propose")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"subjectIds": [s1_id], "maxDepth": 2}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let members = wp["data"]["proposals"][0]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3); // S1, S2, Movie 0 (NO manga 900002)
+
+    // 9. MCP JSON-RPC protocol checks
+    let init = handle_mcp_request(
+        &service,
+        McpRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(1)),
+            method: "initialize".into(),
+            params: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        init.result.unwrap()["serverInfo"]["name"],
+        "anime-knowledge-service"
+    );
+
+    let tools = handle_mcp_request(
+        &service,
+        McpRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(2)),
+            method: "tools/list".into(),
+            params: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 9);
+
+    let call = handle_mcp_request(&service, McpRequest {
+        jsonrpc: Some("2.0".into()), id: Some(json!(3)), method: "tools/call".into(),
+        params: json!({"name": "aks_resolve_external_id", "arguments": {"provider": "bangumi", "externalId": "294993"}})
+    }).await.unwrap();
+    let structured = call.result.unwrap()["structuredContent"].clone();
+    assert_eq!(structured["found"], true);
+    assert_eq!(structured["aksId"], aks_subject_id_from_bgm(294993));
+}

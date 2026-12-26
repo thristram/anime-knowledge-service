@@ -1,0 +1,211 @@
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use anyhow::{bail, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSourceMode {
+    Local,
+    R2,
+}
+
+impl FromStr for SnapshotSourceMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local" | "" => Ok(Self::Local),
+            "r2" => Ok(Self::R2),
+            other => bail!("Invalid SNAPSHOT_SOURCE '{other}': expected 'local' or 'r2'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct R2Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub prefix: String,
+    pub region: String,
+}
+
+impl R2Config {
+    pub fn from_env() -> Option<Self> {
+        let endpoint = env_non_empty("R2_ENDPOINT")?;
+        let bucket = env_non_empty("R2_BUCKET")?;
+        let access_key_id = env_non_empty("R2_ACCESS_KEY_ID")?;
+        let secret_access_key = env_non_empty("R2_SECRET_ACCESS_KEY")?;
+        let prefix = env_or("R2_PREFIX", "aks").trim_matches('/').to_string();
+        let region = env_or("R2_REGION", "auto");
+        Some(Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            bucket,
+            access_key_id,
+            secret_access_key,
+            prefix,
+            region,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderConfig {
+    pub bgm_api_base: String,
+    pub bgm_next_api_base: String,
+    pub bgm_access_token: Option<String>,
+    pub bgm_user_agent: String,
+    pub tmdb_api_base: String,
+    pub tmdb_access_token: Option<String>,
+    pub jikan_api_base: String,
+    pub timeout_ms: u64,
+    pub negative_cache_ttl_secs: i64,
+    pub live_cache_ttl_secs: i64,
+    pub failure_threshold: u32,
+    pub open_seconds: u64,
+}
+
+impl ProviderConfig {
+    pub fn from_env() -> Self {
+        Self {
+            bgm_api_base: env_or("BGM_API_BASE", "https://api.bgm.tv")
+                .trim_end_matches('/')
+                .to_string(),
+            bgm_next_api_base: env_or("BGM_NEXT_API_BASE", "https://next.bgm.tv/p1")
+                .trim_end_matches('/')
+                .to_string(),
+            bgm_access_token: env_non_empty("BGM_ACCESS_TOKEN"),
+            bgm_user_agent: env_or(
+                "BGM_USER_AGENT",
+                "anime-knowledge-service/0.1 (https://github.com/thristram/anime-knowledge-service)",
+            ),
+            tmdb_api_base: env_or("TMDB_API_BASE", "https://api.themoviedb.org/3")
+                .trim_end_matches('/')
+                .to_string(),
+            tmdb_access_token: env_non_empty("TMDB_ACCESS_TOKEN"),
+            jikan_api_base: env_or("JIKAN_API_BASE", "https://api.jikan.moe/v4")
+                .trim_end_matches('/')
+                .to_string(),
+            timeout_ms: env_parse("PROVIDER_TIMEOUT_MS", 8_000),
+            negative_cache_ttl_secs: env_parse("PROVIDER_NEGATIVE_CACHE_TTL_SECONDS", 1_800),
+            live_cache_ttl_secs: env_parse("PROVIDER_LIVE_CACHE_TTL_SECONDS", 86_400),
+            failure_threshold: env_parse("PROVIDER_FAILURE_THRESHOLD", 5),
+            open_seconds: env_parse("PROVIDER_OPEN_SECONDS", 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub host: String,
+    pub port: u16,
+    pub auth_token: Option<String>,
+    pub data_root: PathBuf,
+    pub max_body_bytes: usize,
+    pub snapshot_source: SnapshotSourceMode,
+    pub snapshot_poll_seconds: u64,
+    pub bangumi_archive_release_url: String,
+    pub fribb_anime_lists_url: String,
+    pub r2: Option<R2Config>,
+    pub providers: ProviderConfig,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
+        let host = env_or("AKS_HOST", "127.0.0.1");
+        let port = env_parse("AKS_PORT", 4320u16);
+        let auth_token = env_non_empty("AKS_AUTH_TOKEN");
+        let data_root = PathBuf::from(env_or("AKS_DATA_ROOT", "./data"));
+        let max_body_bytes = env_parse("AKS_MAX_BODY_BYTES", 2 * 1024 * 1024usize);
+        let snapshot_source = SnapshotSourceMode::from_str(&env_or("SNAPSHOT_SOURCE", "local"))?;
+        let snapshot_poll_seconds = env_parse("SNAPSHOT_POLL_SECONDS", 0u64);
+        let bangumi_archive_release_url = env_or(
+            "BANGUMI_ARCHIVE_RELEASE_URL",
+            "https://api.github.com/repos/bangumi/Archive/releases/latest",
+        );
+        let fribb_anime_lists_url = env_or(
+            "FRIBB_ANIME_LISTS_URL",
+            "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
+        );
+        let r2 = R2Config::from_env();
+        let providers = ProviderConfig::from_env();
+
+        Ok(Self {
+            host,
+            port,
+            auth_token,
+            data_root,
+            max_body_bytes,
+            snapshot_source,
+            snapshot_poll_seconds,
+            bangumi_archive_release_url,
+            fribb_anime_lists_url,
+            r2,
+            providers,
+        })
+    }
+
+    pub fn validate_for_serve(&self) -> Result<()> {
+        if !is_loopback_host(&self.host) {
+            match &self.auth_token {
+                Some(tok) if tok.len() >= 32 => {}
+                _ => bail!(
+                    "AKS_AUTH_TOKEN (minimum 32 characters) is mandatory when binding to non-loopback host '{}'",
+                    self.host
+                ),
+            }
+        }
+        if self.snapshot_source == SnapshotSourceMode::R2 && self.r2.is_none() {
+            bail!("SNAPSHOT_SOURCE=r2 requires R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY");
+        }
+        Ok(())
+    }
+
+    pub fn imports_dir(&self) -> PathBuf {
+        self.data_root.join("imports")
+    }
+
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_root.join("snapshots")
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.data_root.join("staging")
+    }
+
+    pub fn active_file(&self) -> PathBuf {
+        self.data_root.join("active.json")
+    }
+
+    pub fn registry_db_path(&self) -> PathBuf {
+        self.data_root.join("registry.db")
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    env_non_empty(key).unwrap_or_else(|| default.to_string())
+}
+
+fn env_parse<T: FromStr>(key: &str, default: T) -> T {
+    env_non_empty(key)
+        .and_then(|v| v.parse::<T>().ok())
+        .unwrap_or(default)
+}

@@ -1,0 +1,9 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+*.db.zst
+.env
+.env.local
+.DS_Store

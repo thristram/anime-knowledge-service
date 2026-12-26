@@ -1,0 +1,1381 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use crate::bangumi::codetables::is_strong_work_relation;
+use crate::config::{AppConfig, SnapshotSourceMode};
+use crate::db::registry::RegistryStore;
+use crate::error::{AksError, AksResult};
+use crate::identity::{
+    aks_episode_id_from_bgm, aks_subject_id_from_bgm, aks_work_id, decode_legacy_bgm_id,
+    encode_legacy_bgm_id,
+};
+use crate::models::{
+    build_external_url, BatchSubjectsRequest, BatchSubjectsResponse, Capabilities, Character,
+    EntityCounts, Episode, EpisodesResponse, ExternalRef, Freshness, IngestStatusResponse,
+    MappingStatus, Page, Person, PersonCapabilities, ProposeWorksRequest, ProposeWorksResponse,
+    ReadyResponse, ResolveExternalRequest, ResolveExternalResponse, ResolvedExternalItem,
+    ResponseMeta, SearchHit, SearchRequest, SearchResponse, StatusResponse, Subject,
+    SubjectSummary, SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest,
+    UpsertMappingResponse, Work, WorkProposal, WorkProposalMember, WorkSummary,
+};
+use crate::providers::bangumi::BangumiLiveClient;
+use crate::providers::mal::JikanLiveClient;
+use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
+use crate::providers::tmdb::TmdbLiveClient;
+use crate::snapshot::manager::SnapshotManager;
+
+pub struct AksService {
+    pub config: AppConfig,
+    pub snapshots: Arc<SnapshotManager>,
+    pub registry: Arc<dyn RegistryStore>,
+    pub bgm: BangumiLiveClient,
+    pub tmdb: TmdbLiveClient,
+    pub jikan: JikanLiveClient,
+}
+
+impl AksService {
+    pub fn new(
+        config: AppConfig,
+        snapshots: Arc<SnapshotManager>,
+        registry: Arc<dyn RegistryStore>,
+    ) -> Self {
+        let bgm = BangumiLiveClient::new(&config.providers);
+        let tmdb = TmdbLiveClient::new(&config.providers);
+        let jikan = JikanLiveClient::new(&config.providers);
+        Self {
+            config,
+            snapshots,
+            registry,
+            bgm,
+            tmdb,
+            jikan,
+        }
+    }
+
+    pub async fn ready(&self) -> ReadyResponse {
+        let active_version = self.snapshots.active_version().await;
+        let archive_ok = active_version.is_some();
+        let registry_ok = self.registry.health_check().await.unwrap_or(false);
+        let mut providers = vec!["bangumi".to_string(), "jikan".to_string()];
+        if self.tmdb.is_enabled() {
+            providers.push("tmdb".to_string());
+        }
+        ReadyResponse {
+            ready: archive_ok && registry_ok,
+            active_version,
+            archive_ok,
+            registry_ok,
+            providers_configured: providers,
+        }
+    }
+
+    pub async fn status(&self) -> AksResult<StatusResponse> {
+        let archive = self.snapshots.current().await;
+        let external_refs = self.registry.count_external_refs().await.unwrap_or(0);
+        let history = self
+            .registry
+            .list_ingest_history(1)
+            .await
+            .unwrap_or_default();
+        let last_archive_sync_at = history.first().and_then(|h| {
+            h.completed_at
+                .clone()
+                .or_else(|| Some(h.started_at.clone()))
+        });
+        let (active_version, counts, pc_avail) = match &archive {
+            Some(arc) => (
+                Some(arc.version.clone()),
+                EntityCounts {
+                    works: 0,
+                    subjects: arc.counts.subjects,
+                    episodes: arc.counts.episodes,
+                    persons: arc.counts.persons,
+                    characters: arc.counts.characters,
+                    subject_relations: arc.counts.subject_relations,
+                    subject_persons: arc.counts.subject_persons,
+                    subject_characters: arc.counts.subject_characters,
+                    person_characters: arc.counts.person_characters,
+                    community_mappings: arc.counts.community_mappings,
+                    external_refs,
+                },
+                arc.person_characters_available,
+            ),
+            None => (
+                None,
+                EntityCounts {
+                    external_refs,
+                    ..Default::default()
+                },
+                false,
+            ),
+        };
+        Ok(StatusResponse {
+            service: "anime-knowledge-service".to_string(),
+            active_version,
+            snapshot_source: match self.config.snapshot_source {
+                SnapshotSourceMode::Local => "local".to_string(),
+                SnapshotSourceMode::R2 => "r2".to_string(),
+            },
+            counts,
+            last_archive_sync_at,
+            capabilities: Capabilities {
+                person_characters_available: pc_avail,
+                live_bangumi_enabled: true,
+                live_tmdb_enabled: self.tmdb.is_enabled(),
+                live_jikan_enabled: true,
+                r2_enabled: self.snapshots.r2.is_some(),
+            },
+        })
+    }
+
+    pub async fn ingest_status(&self) -> AksResult<IngestStatusResponse> {
+        let active_version = self.snapshots.active_version().await;
+        let history = self.registry.list_ingest_history(25).await?;
+        Ok(IngestStatusResponse {
+            active_version,
+            history,
+        })
+    }
+
+    fn meta(
+        &self,
+        version: Option<String>,
+        freshness: Freshness,
+        redirected_from: Option<String>,
+        warnings: Vec<String>,
+    ) -> ResponseMeta {
+        ResponseMeta {
+            knowledge_version: version,
+            freshness,
+            redirected_from,
+            warnings,
+        }
+    }
+
+    async fn resolve_canonical_id(&self, id: &str) -> (String, Option<String>) {
+        if let Ok(Some(target)) = self.registry.resolve_redirect(id).await {
+            (target, Some(id.to_string()))
+        } else {
+            (id.to_string(), None)
+        }
+    }
+
+    /// Merge external refs respecting precedence: MANUAL_PINNED > REJECTED > AUTO_VERIFIED > CANDIDATE.
+    fn merge_external_refs(
+        mut archive_refs: Vec<ExternalRef>,
+        registry_refs: Vec<ExternalRef>,
+    ) -> Vec<ExternalRef> {
+        let mut by_key: HashMap<(String, String), ExternalRef> = HashMap::new();
+        for r in archive_refs.drain(..) {
+            by_key.insert((r.provider.clone(), r.entity_type.clone()), r);
+        }
+        for r in registry_refs {
+            let key = (r.provider.clone(), r.entity_type.clone());
+            match by_key.get(&key) {
+                Some(existing)
+                    if existing.mapping_status.precedence() > r.mapping_status.precedence() => {}
+                _ => {
+                    by_key.insert(key, r);
+                }
+            }
+        }
+        let mut out: Vec<ExternalRef> = by_key
+            .into_values()
+            .filter(|r| r.mapping_status != MappingStatus::Rejected)
+            .collect();
+        out.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then(a.entity_type.cmp(&b.entity_type))
+        });
+        out
+    }
+
+    pub async fn search(&self, req: &SearchRequest) -> AksResult<(ResponseMeta, SearchResponse)> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Err(AksError::BadRequest("query must not be empty".to_string()));
+        }
+        let limit = req.limit.clamp(1, 50);
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        let mut results: Vec<SearchHit> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut warnings = Vec::new();
+        let mut freshness = Freshness::Snapshot;
+
+        if let Some(arc) = &archive {
+            let matches = arc.search(query, &req.entity_types, &req.media_types, limit)?;
+            for m in matches {
+                if !seen.insert(m.aks_id.clone()) {
+                    continue;
+                }
+                match m.entity_type.as_str() {
+                    "SUBJECT" => {
+                        if let Some(mut summary) = arc.get_subject_summary_by_aks_id(&m.aks_id)? {
+                            let reg_refs = self
+                                .registry
+                                .get_external_refs(&m.aks_id)
+                                .await
+                                .unwrap_or_default();
+                            summary.external_refs =
+                                Self::merge_external_refs(summary.external_refs, reg_refs);
+                            if let Ok(Some(cached)) =
+                                self.registry.get_live_subject(&m.aks_id).await
+                            {
+                                summary.images = cached.value.images;
+                            }
+                            summary.work_id = self
+                                .registry
+                                .get_work_id_for_subject(&m.aks_id)
+                                .await
+                                .unwrap_or(None);
+                            results.push(SearchHit {
+                                entity_type: "SUBJECT".to_string(),
+                                id: m.aks_id,
+                                score: m.score,
+                                source: "local".to_string(),
+                                subject: Some(summary),
+                                person: None,
+                                character: None,
+                                work: None,
+                            });
+                        }
+                    }
+                    "PERSON" => {
+                        if let Some((person, _, _)) = arc.get_person_by_aks_id(&m.aks_id)? {
+                            results.push(SearchHit {
+                                entity_type: "PERSON".to_string(),
+                                id: m.aks_id,
+                                score: m.score,
+                                source: "local".to_string(),
+                                subject: None,
+                                person: Some(person),
+                                character: None,
+                                work: None,
+                            });
+                        }
+                    }
+                    "CHARACTER" => {
+                        if let Some((ch, _, _)) = arc.get_character_by_aks_id(&m.aks_id)? {
+                            results.push(SearchHit {
+                                entity_type: "CHARACTER".to_string(),
+                                id: m.aks_id,
+                                score: m.score,
+                                source: "local".to_string(),
+                                subject: None,
+                                person: None,
+                                character: Some(ch),
+                                work: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            warnings.push("No active archive snapshot loaded".to_string());
+        }
+
+        let want_live = req.fallback.eq_ignore_ascii_case("live")
+            && results.len() < limit
+            && (req.entity_types.is_empty()
+                || req
+                    .entity_types
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("SUBJECT")));
+
+        if want_live {
+            let live_items = self
+                .bgm
+                .search_subjects(
+                    query,
+                    &req.media_types,
+                    limit.saturating_sub(results.len()).max(5),
+                )
+                .await;
+            if !live_items.is_empty() {
+                freshness = Freshness::LiveProxy;
+            }
+            for subj in live_items {
+                if !seen.insert(subj.id.clone()) {
+                    continue;
+                }
+                let _ = self
+                    .registry
+                    .put_live_subject(&subj, self.config.providers.live_cache_ttl_secs)
+                    .await;
+                for r in &subj.external_refs {
+                    let _ = self.registry.upsert_external_ref(&subj.id, r, false).await;
+                }
+                let summary = SubjectSummary {
+                    id: subj.id.clone(),
+                    work_id: None,
+                    media_type: subj.media_type.clone(),
+                    format: subj.format.clone(),
+                    names: subj.names.clone(),
+                    air_date: subj.air_date.clone(),
+                    total_episodes: subj.total_episodes,
+                    score: subj.score,
+                    images: subj.images.clone(),
+                    external_refs: subj.external_refs.clone(),
+                };
+                results.push(SearchHit {
+                    entity_type: "SUBJECT".to_string(),
+                    id: subj.id,
+                    score: 0.78,
+                    source: "live_proxy".to_string(),
+                    subject: Some(summary),
+                    person: None,
+                    character: None,
+                    work: None,
+                });
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        Ok((
+            self.meta(version, freshness, None, warnings),
+            SearchResponse { results },
+        ))
+    }
+
+    pub async fn get_subject(
+        &self,
+        raw_id: &str,
+        includes: &[String],
+        refresh: &str,
+    ) -> AksResult<(ResponseMeta, Subject)> {
+        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_id).await;
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        let mut warnings = Vec::new();
+        let mut freshness = Freshness::Snapshot;
+
+        let include_all = includes.iter().any(|s| s == "*");
+        let want =
+            |name: &str| include_all || includes.iter().any(|s| s.eq_ignore_ascii_case(name));
+
+        let cached_live = self
+            .registry
+            .get_live_subject(&subject_id)
+            .await
+            .ok()
+            .flatten();
+        let archive_raw = match &archive {
+            Some(arc) => arc.get_subject_by_aks_id(&subject_id)?,
+            None => None,
+        };
+
+        let (mut subject, bgm_id_opt) = match archive_raw {
+            Some(raw) => {
+                let archive_refs = archive
+                    .as_ref()
+                    .map(|a| a.external_refs_for_bgm(raw.bgm_id))
+                    .unwrap_or_default();
+                let s = Subject {
+                    id: raw.aks_id.clone(),
+                    work_id: self
+                        .registry
+                        .get_work_id_for_subject(&raw.aks_id)
+                        .await
+                        .unwrap_or(None),
+                    media_type: raw.media_type,
+                    format: raw.format,
+                    names: raw.names,
+                    air_date: raw.air_date,
+                    total_episodes: raw.total_episodes,
+                    duration: raw.duration,
+                    score: raw.score,
+                    rank: raw.rank,
+                    nsfw: raw.nsfw,
+                    summary: raw.summary,
+                    tags: raw.tags,
+                    images: cached_live.as_ref().and_then(|c| c.value.images.clone()),
+                    official_website: raw.official_website,
+                    external_refs: archive_refs,
+                    episodes: None,
+                    relations: None,
+                    staff: None,
+                    characters: None,
+                    work: None,
+                };
+                if cached_live.is_some() {
+                    freshness = Freshness::CachedLive;
+                }
+                (s, Some(raw.bgm_id))
+            }
+            None => {
+                let Some(entry) = cached_live else {
+                    return Err(AksError::NotFound(format!(
+                        "Subject '{subject_id}' not found"
+                    )));
+                };
+                freshness = Freshness::CachedLive;
+                let bgm_id = entry
+                    .value
+                    .external_refs
+                    .iter()
+                    .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                    .and_then(|r| r.external_id.parse::<i64>().ok());
+                (entry.value, bgm_id)
+            }
+        };
+
+        // Live refresh images when missing or forced.
+        let need_images = subject.images.is_none();
+        let do_live = refresh.eq_ignore_ascii_case("live")
+            || (refresh.eq_ignore_ascii_case("auto") && need_images);
+        if do_live {
+            if let Some(bgm_id) = bgm_id_opt {
+                let neg_key = format!("bgm:images:{bgm_id}");
+                let neg_hit = !refresh.eq_ignore_ascii_case("live")
+                    && self
+                        .registry
+                        .is_negatively_cached(&neg_key)
+                        .await
+                        .unwrap_or(false);
+                if !neg_hit {
+                    if let Some(imgs) = self.bgm.get_subject_images_fallback(bgm_id).await {
+                        subject.images = Some(imgs);
+                        freshness = Freshness::LiveProxy;
+                        let _ = self
+                            .registry
+                            .put_live_subject(&subject, self.config.providers.live_cache_ttl_secs)
+                            .await;
+                    } else if let Some(live_subj) = self.bgm.get_subject(bgm_id).await {
+                        if live_subj.images.is_some() {
+                            subject.images = live_subj.images;
+                        }
+                        if subject.summary.is_none() {
+                            subject.summary = live_subj.summary;
+                        }
+                        freshness = Freshness::LiveProxy;
+                        let _ = self
+                            .registry
+                            .put_live_subject(&subject, self.config.providers.live_cache_ttl_secs)
+                            .await;
+                    } else {
+                        let _ = self
+                            .registry
+                            .set_negative_cache(
+                                &neg_key,
+                                "not_found_or_error",
+                                self.config.providers.negative_cache_ttl_secs,
+                            )
+                            .await;
+                        warnings.push("Bangumi live image fetch unavailable".to_string());
+                    }
+                }
+            }
+        }
+
+        // Merge external refs (registry MANUAL_PINNED wins over community & snapshot).
+        let reg_refs = self
+            .registry
+            .get_external_refs(&subject_id)
+            .await
+            .unwrap_or_default();
+        subject.external_refs = Self::merge_external_refs(subject.external_refs, reg_refs);
+
+        if want("episodes") {
+            let (_, ep_resp) = self.get_subject_episodes(&subject_id, &[], refresh).await?;
+            subject.episodes = Some(ep_resp.episodes);
+        }
+        if let (Some(arc), Some(bgm_id)) = (&archive, bgm_id_opt) {
+            if want("relations") {
+                subject.relations = Some(arc.get_subject_relations(bgm_id, 30)?);
+            }
+            if want("staff") {
+                subject.staff = Some(arc.get_subject_staff(bgm_id, 50)?);
+            }
+            if want("characters") {
+                subject.characters = Some(arc.get_subject_characters(bgm_id, 50)?);
+            }
+        }
+        if want("work") {
+            if let Some(work_id) = &subject.work_id {
+                if let Ok(Some(w)) = self.registry.get_work(work_id).await {
+                    subject.work = Some(WorkSummary {
+                        id: w.id,
+                        names: w.names,
+                        first_air_year: w.first_air_year,
+                        images: w.images,
+                    });
+                }
+            }
+        }
+
+        Ok((
+            self.meta(version, freshness, redirected_from, warnings),
+            subject,
+        ))
+    }
+
+    pub async fn batch_subjects(
+        &self,
+        req: &BatchSubjectsRequest,
+    ) -> AksResult<(ResponseMeta, BatchSubjectsResponse)> {
+        if req.ids.len() > 200 {
+            return Err(AksError::BadRequest("batch ids limit is 200".to_string()));
+        }
+        let version = self.snapshots.active_version().await;
+        let mut items = HashMap::new();
+        let mut missing = Vec::new();
+        let mut redirects = HashMap::new();
+        let mut seen = HashSet::new();
+
+        for raw_id in &req.ids {
+            if !seen.insert(raw_id.clone()) {
+                continue;
+            }
+            match self.get_subject(raw_id, &req.include, &req.refresh).await {
+                Ok((meta, subj)) => {
+                    if let Some(from) = meta.redirected_from {
+                        redirects.insert(from, subj.id.clone());
+                    }
+                    items.insert(subj.id.clone(), subj);
+                }
+                Err(AksError::NotFound(_)) => missing.push(raw_id.clone()),
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok((
+            self.meta(version, Freshness::Snapshot, None, Vec::new()),
+            BatchSubjectsResponse {
+                items,
+                missing,
+                redirects,
+            },
+        ))
+    }
+
+    pub async fn get_subject_episodes(
+        &self,
+        raw_subject_id: &str,
+        types: &[String],
+        refresh: &str,
+    ) -> AksResult<(ResponseMeta, EpisodesResponse)> {
+        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_subject_id).await;
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        let mut freshness = Freshness::Snapshot;
+
+        let mut episodes = match &archive {
+            Some(arc) => arc.get_episodes_for_subject(&subject_id, types)?,
+            None => Vec::new(),
+        };
+
+        let cached_eps = self
+            .registry
+            .get_live_episodes(&subject_id)
+            .await
+            .ok()
+            .flatten();
+        if let Some(entry) = &cached_eps {
+            if (episodes.is_empty() || refresh.eq_ignore_ascii_case("auto"))
+                && !entry.is_expired()
+                && entry.value.len() >= episodes.len()
+            {
+                episodes = entry
+                    .value
+                    .iter()
+                    .filter(|e| {
+                        types.is_empty()
+                            || types
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(&e.episode_type))
+                    })
+                    .cloned()
+                    .collect();
+                freshness = Freshness::CachedLive;
+            }
+        }
+
+        let need_live = refresh.eq_ignore_ascii_case("live")
+            || (refresh.eq_ignore_ascii_case("auto") && episodes.is_empty());
+        if need_live {
+            let bgm_id_opt = match &archive {
+                Some(arc) => arc.get_subject_bgm_id(&subject_id).ok().flatten(),
+                None => None,
+            }
+            .or_else(|| futures_fallback_bgm_id(&self.registry, &subject_id));
+
+            if let Some(bgm_id) = bgm_id_opt {
+                if let Some(live_eps) = self.bgm.get_episodes(bgm_id).await {
+                    let _ = self
+                        .registry
+                        .put_live_episodes(
+                            &subject_id,
+                            &live_eps,
+                            self.config.providers.live_cache_ttl_secs,
+                        )
+                        .await;
+                    episodes = live_eps
+                        .into_iter()
+                        .filter(|e| {
+                            types.is_empty()
+                                || types
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case(&e.episode_type))
+                        })
+                        .collect();
+                    freshness = Freshness::LiveProxy;
+                }
+            }
+        }
+
+        let total = episodes.len();
+        Ok((
+            self.meta(version, freshness, redirected_from, Vec::new()),
+            EpisodesResponse {
+                subject_id,
+                total,
+                episodes,
+            },
+        ))
+    }
+
+    pub async fn get_episode(&self, episode_id: &str) -> AksResult<(ResponseMeta, Episode)> {
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+        let ep = archive
+            .get_episode_by_aks_id(episode_id)?
+            .ok_or_else(|| AksError::NotFound(format!("Episode '{episode_id}' not found")))?;
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            ep,
+        ))
+    }
+
+    pub async fn get_work(&self, work_id: &str) -> AksResult<(ResponseMeta, Work)> {
+        let (canonical, redirected_from) = self.resolve_canonical_id(work_id).await;
+        let work = self
+            .registry
+            .get_work(&canonical)
+            .await?
+            .ok_or_else(|| AksError::NotFound(format!("Work '{work_id}' not found")))?;
+        let version = self.snapshots.active_version().await;
+        Ok((
+            self.meta(version, Freshness::Snapshot, redirected_from, Vec::new()),
+            work,
+        ))
+    }
+
+    pub async fn get_person(
+        &self,
+        person_id: &str,
+        includes: &[String],
+        media_types: &[String],
+        roles: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> AksResult<(ResponseMeta, Person)> {
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+        let (summary, raw_summary, bgm_id) = archive
+            .get_person_by_aks_id(person_id)?
+            .ok_or_else(|| AksError::NotFound(format!("Person '{person_id}' not found")))?;
+        let offset = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let lim = limit.clamp(1, 50);
+        let want = |k: &str| includes.iter().any(|s| s.eq_ignore_ascii_case(k));
+
+        let credits = if want("credits") {
+            let (items, total) =
+                archive.get_person_credits(bgm_id, media_types, roles, lim, offset)?;
+            let next_cursor = if (offset + items.len()) < total as usize {
+                Some((offset + items.len()).to_string())
+            } else {
+                None
+            };
+            Some(Page {
+                items,
+                total,
+                limit: lim,
+                next_cursor,
+            })
+        } else {
+            None
+        };
+
+        let voiced_characters = if want("voicedCharacters") {
+            let (items, total) =
+                archive.get_person_voiced_characters(bgm_id, media_types, lim, offset)?;
+            let next_cursor = if (offset + items.len()) < total as usize {
+                Some((offset + items.len()).to_string())
+            } else {
+                None
+            };
+            Some(Page {
+                items,
+                total,
+                limit: lim,
+                next_cursor,
+            })
+        } else {
+            None
+        };
+
+        let person = Person {
+            id: summary.id,
+            kind: summary.kind,
+            names: summary.names,
+            careers: summary.careers,
+            summary: raw_summary,
+            images: summary.images,
+            external_refs: summary.external_refs,
+            credits,
+            voiced_characters,
+            capabilities: PersonCapabilities {
+                person_characters_available: archive.person_characters_available,
+            },
+        };
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            person,
+        ))
+    }
+
+    pub async fn get_character(
+        &self,
+        char_id: &str,
+        includes: &[String],
+        media_types: &[String],
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> AksResult<(ResponseMeta, Character)> {
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+        let (summary, raw_summary, bgm_id) = archive
+            .get_character_by_aks_id(char_id)?
+            .ok_or_else(|| AksError::NotFound(format!("Character '{char_id}' not found")))?;
+        let offset = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        let lim = limit.clamp(1, 50);
+        let appearances = if includes
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("appearances"))
+        {
+            let (items, total) =
+                archive.get_character_appearances(bgm_id, media_types, lim, offset)?;
+            let next_cursor = if (offset + items.len()) < total as usize {
+                Some((offset + items.len()).to_string())
+            } else {
+                None
+            };
+            Some(Page {
+                items,
+                total,
+                limit: lim,
+                next_cursor,
+            })
+        } else {
+            None
+        };
+        let character = Character {
+            id: summary.id,
+            names: summary.names,
+            gender: summary.gender,
+            summary: raw_summary,
+            images: summary.images,
+            external_refs: summary.external_refs,
+            appearances,
+        };
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            character,
+        ))
+    }
+
+    pub async fn resolve_external(
+        &self,
+        req: &ResolveExternalRequest,
+    ) -> AksResult<(ResponseMeta, ResolveExternalResponse)> {
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        let allow_live = req.fallback.eq_ignore_ascii_case("live");
+        let mut resolved = Vec::with_capacity(req.refs.len());
+
+        for input in &req.refs {
+            let provider = input.provider.trim().to_ascii_lowercase();
+            let ext_id = input.external_id.trim();
+
+            let item = match provider.as_str() {
+                "legacy_host_subject" => {
+                    match ext_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| decode_legacy_bgm_id(n).ok())
+                    {
+                        Some(bgm_id) => {
+                            let aks_id = aks_subject_id_from_bgm(bgm_id as i64);
+                            let found_in_arc = archive.as_ref().and_then(|a| {
+                                a.get_subject_by_bgm_id(bgm_id as i64).ok().flatten()
+                            });
+                            if let Some(raw) = found_in_arc {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(aks_id),
+                                    entity_type: Some("SUBJECT".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(serde_json::json!({
+                                        "bgmId": bgm_id,
+                                        "name": raw.names.original,
+                                        "nameCn": raw.names.zh,
+                                    })),
+                                }
+                            } else if req.auto_create {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(aks_id),
+                                    entity_type: Some("SUBJECT".to_string()),
+                                    match_status: "DERIVED_UNVERIFIED".to_string(),
+                                    summary: Some(serde_json::json!({ "bgmId": bgm_id })),
+                                }
+                            } else {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: None,
+                                    entity_type: None,
+                                    match_status: "NOT_FOUND".to_string(),
+                                    summary: None,
+                                }
+                            }
+                        }
+                        None => ResolvedExternalItem {
+                            input: input.clone(),
+                            aks_id: None,
+                            entity_type: None,
+                            match_status: "INVALID_ID".to_string(),
+                            summary: None,
+                        },
+                    }
+                }
+                "legacy_host_episode" => {
+                    // Host AnimeEpisode.js mistakenly called reverseNumericId(rawEpisodeId).
+                    // Invert it by calling encode_legacy_bgm_id(storedEpisodeId).
+                    match ext_id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| encode_legacy_bgm_id(n).ok())
+                    {
+                        Some(raw_ep_id) => {
+                            let aks_id = aks_episode_id_from_bgm(raw_ep_id as i64);
+                            let found_ep = archive.as_ref().and_then(|a| {
+                                a.get_episode_by_bgm_id(raw_ep_id as i64).ok().flatten()
+                            });
+                            if let Some(ep) = found_ep {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(aks_id),
+                                    entity_type: Some("EPISODE".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(serde_json::json!({
+                                        "bgmEpisodeId": raw_ep_id,
+                                        "subjectId": ep.subject_id,
+                                        "sort": ep.sort,
+                                    })),
+                                }
+                            } else if req.auto_create {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(aks_id),
+                                    entity_type: Some("EPISODE".to_string()),
+                                    match_status: "DERIVED_UNVERIFIED".to_string(),
+                                    summary: Some(serde_json::json!({ "bgmEpisodeId": raw_ep_id })),
+                                }
+                            } else {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: None,
+                                    entity_type: None,
+                                    match_status: "NOT_FOUND".to_string(),
+                                    summary: None,
+                                }
+                            }
+                        }
+                        None => ResolvedExternalItem {
+                            input: input.clone(),
+                            aks_id: None,
+                            entity_type: None,
+                            match_status: "INVALID_ID".to_string(),
+                            summary: None,
+                        },
+                    }
+                }
+                "bangumi" => {
+                    let et = input
+                        .entity_type
+                        .as_deref()
+                        .unwrap_or("subject")
+                        .to_ascii_lowercase();
+                    let bgm_id_res = ext_id.parse::<i64>();
+                    match (et.as_str(), bgm_id_res) {
+                        ("subject", Ok(bgm_id)) if bgm_id > 0 => {
+                            let arc_hit = archive
+                                .as_ref()
+                                .and_then(|a| a.get_subject_by_bgm_id(bgm_id).ok().flatten());
+                            if let Some(raw) = arc_hit {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(raw.aks_id),
+                                    entity_type: Some("SUBJECT".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(serde_json::json!({
+                                        "name": raw.names.original,
+                                        "nameCn": raw.names.zh,
+                                        "mediaType": raw.media_type,
+                                        "format": raw.format,
+                                    })),
+                                }
+                            } else if allow_live {
+                                if let Some(live) = self.bgm.get_subject(bgm_id).await {
+                                    let _ = self
+                                        .registry
+                                        .put_live_subject(
+                                            &live,
+                                            self.config.providers.live_cache_ttl_secs,
+                                        )
+                                        .await;
+                                    ResolvedExternalItem {
+                                        input: input.clone(),
+                                        aks_id: Some(live.id),
+                                        entity_type: Some("SUBJECT".to_string()),
+                                        match_status: "MATCHED_LIVE".to_string(),
+                                        summary: Some(serde_json::json!({
+                                            "name": live.names.original,
+                                            "nameCn": live.names.zh,
+                                        })),
+                                    }
+                                } else {
+                                    not_found_item(input)
+                                }
+                            } else if req.auto_create {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(aks_subject_id_from_bgm(bgm_id)),
+                                    entity_type: Some("SUBJECT".to_string()),
+                                    match_status: "DERIVED_UNVERIFIED".to_string(),
+                                    summary: None,
+                                }
+                            } else {
+                                not_found_item(input)
+                            }
+                        }
+                        ("episode", Ok(bgm_id)) if bgm_id > 0 => {
+                            let hit = archive
+                                .as_ref()
+                                .and_then(|a| a.get_episode_by_bgm_id(bgm_id).ok().flatten());
+                            if let Some(ep) = hit {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(ep.id),
+                                    entity_type: Some("EPISODE".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(
+                                        serde_json::json!({ "subjectId": ep.subject_id, "sort": ep.sort }),
+                                    ),
+                                }
+                            } else {
+                                not_found_item(input)
+                            }
+                        }
+                        ("person", Ok(bgm_id)) if bgm_id > 0 => {
+                            let hit = archive
+                                .as_ref()
+                                .and_then(|a| a.get_person_by_bgm_id(bgm_id).ok().flatten());
+                            if let Some(p) = hit {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(p.id),
+                                    entity_type: Some("PERSON".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(
+                                        serde_json::json!({ "name": p.names.original, "kind": p.kind }),
+                                    ),
+                                }
+                            } else {
+                                not_found_item(input)
+                            }
+                        }
+                        ("character", Ok(bgm_id)) if bgm_id > 0 => {
+                            let hit = archive
+                                .as_ref()
+                                .and_then(|a| a.get_character_by_bgm_id(bgm_id).ok().flatten());
+                            if let Some(c) = hit {
+                                ResolvedExternalItem {
+                                    input: input.clone(),
+                                    aks_id: Some(c.id),
+                                    entity_type: Some("CHARACTER".to_string()),
+                                    match_status: "MATCHED".to_string(),
+                                    summary: Some(serde_json::json!({ "name": c.names.original })),
+                                }
+                            } else {
+                                not_found_item(input)
+                            }
+                        }
+                        _ => not_found_item(input),
+                    }
+                }
+                other => {
+                    // Check registry first, then archive community_mappings.
+                    if let Ok(Some(aks_id)) =
+                        self.registry.find_aks_id_by_external(other, ext_id).await
+                    {
+                        ResolvedExternalItem {
+                            input: input.clone(),
+                            aks_id: Some(aks_id),
+                            entity_type: Some("SUBJECT".to_string()),
+                            match_status: "MATCHED".to_string(),
+                            summary: None,
+                        }
+                    } else if let Some(bgm_id) = archive
+                        .as_ref()
+                        .and_then(|a| a.find_bgm_id_by_community_ref(other, ext_id).ok().flatten())
+                    {
+                        ResolvedExternalItem {
+                            input: input.clone(),
+                            aks_id: Some(aks_subject_id_from_bgm(bgm_id)),
+                            entity_type: Some("SUBJECT".to_string()),
+                            match_status: "MATCHED".to_string(),
+                            summary: Some(serde_json::json!({ "bgmId": bgm_id })),
+                        }
+                    } else {
+                        not_found_item(input)
+                    }
+                }
+            };
+
+            resolved.push(item);
+        }
+
+        Ok((
+            self.meta(version, Freshness::Snapshot, None, Vec::new()),
+            ResolveExternalResponse { resolved },
+        ))
+    }
+
+    pub async fn upsert_subject_mapping(
+        &self,
+        raw_subject_id: &str,
+        req: &UpsertMappingRequest,
+    ) -> AksResult<(ResponseMeta, UpsertMappingResponse)> {
+        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_subject_id).await;
+        let provider = req.provider.trim().to_ascii_lowercase();
+        let entity_type = req.entity_type.trim().to_ascii_lowercase();
+        let ext_id = req.external_id.trim();
+        if provider.is_empty() || entity_type.is_empty() || ext_id.is_empty() {
+            return Err(AksError::BadRequest(
+                "provider, entityType, and externalId are required".to_string(),
+            ));
+        }
+
+        // Enrich TMDB metadata when missing and provider is enabled.
+        let mut meta = req.meta.clone();
+        if provider == "tmdb" && meta.is_none() && self.tmdb.is_enabled() {
+            if let Ok(tmdb_num) = ext_id.parse::<i64>() {
+                let details = if entity_type == "movie" {
+                    self.tmdb.get_movie_details(tmdb_num).await
+                } else {
+                    self.tmdb.get_tv_details(tmdb_num).await
+                };
+                if let Some(d) = details {
+                    meta = Some(crate::models::ExternalRefMeta {
+                        original_name: Some(d.original_name),
+                        start_year: d.start_year,
+                    });
+                }
+            }
+        }
+
+        let ext_ref = ExternalRef {
+            provider: provider.clone(),
+            entity_type: entity_type.clone(),
+            external_id: ext_id.to_string(),
+            url: build_external_url(&provider, &entity_type, ext_id),
+            mapping_status: req.status,
+            confidence: if req.status == MappingStatus::ManualPinned {
+                1.0
+            } else {
+                0.8
+            },
+            season_number: req.season_number,
+            episode_offset: req.episode_offset,
+            meta,
+            source: Some(req.status.as_str().to_string()),
+        };
+
+        let force = matches!(
+            req.status,
+            MappingStatus::ManualPinned | MappingStatus::Rejected
+        );
+        self.registry
+            .upsert_external_ref(&subject_id, &ext_ref, force)
+            .await?;
+
+        let archive = self.snapshots.current().await;
+        let archive_refs = match &archive {
+            Some(arc) => arc
+                .get_subject_bgm_id(&subject_id)
+                .ok()
+                .flatten()
+                .map(|id| arc.external_refs_for_bgm(id))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let reg_refs = self.registry.get_external_refs(&subject_id).await?;
+        let merged = Self::merge_external_refs(archive_refs, reg_refs);
+
+        Ok((
+            self.meta(
+                archive.map(|a| a.version.clone()),
+                Freshness::Snapshot,
+                redirected_from,
+                Vec::new(),
+            ),
+            UpsertMappingResponse {
+                subject_id,
+                external_refs: merged,
+            },
+        ))
+    }
+
+    pub async fn sync_subject(
+        &self,
+        raw_subject_id: &str,
+        req: &SyncSubjectRequest,
+    ) -> AksResult<(ResponseMeta, SyncSubjectResponse)> {
+        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_subject_id).await;
+        let archive = self.snapshots.current().await;
+        let mut updated_providers = Vec::new();
+
+        let refresh_mode = if req.force_images || req.force_episodes || req.providers.is_empty() {
+            "live"
+        } else {
+            "auto"
+        };
+        let includes = vec!["episodes".to_string()];
+        let (_, mut subj) = self
+            .get_subject(&subject_id, &includes, refresh_mode)
+            .await?;
+        if req.force_images
+            || req.force_episodes
+            || req
+                .providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("bangumi"))
+        {
+            updated_providers.push("bangumi".to_string());
+        }
+
+        let want_tmdb =
+            req.rematch_external || req.providers.iter().any(|p| p.eq_ignore_ascii_case("tmdb"));
+        if want_tmdb && self.tmdb.is_enabled() {
+            if let Some(tmdb_ref) =
+                match_tmdb_for_subject(&subj, archive.as_deref(), &self.tmdb).await
+            {
+                if self
+                    .registry
+                    .upsert_external_ref(&subject_id, &tmdb_ref, false)
+                    .await
+                    .unwrap_or(false)
+                {
+                    updated_providers.push("tmdb".to_string());
+                }
+            }
+        }
+
+        let want_mal =
+            req.rematch_external || req.providers.iter().any(|p| p.eq_ignore_ascii_case("mal"));
+        if want_mal {
+            if let Some(mal_ref) = match_mal_for_subject(&subj, &self.jikan).await {
+                if self
+                    .registry
+                    .upsert_external_ref(&subject_id, &mal_ref, false)
+                    .await
+                    .unwrap_or(false)
+                {
+                    updated_providers.push("mal".to_string());
+                }
+            }
+        }
+
+        let reg_refs = self
+            .registry
+            .get_external_refs(&subject_id)
+            .await
+            .unwrap_or_default();
+        subj.external_refs = Self::merge_external_refs(subj.external_refs, reg_refs);
+
+        Ok((
+            self.meta(
+                archive.map(|a| a.version.clone()),
+                Freshness::LiveProxy,
+                redirected_from,
+                Vec::new(),
+            ),
+            SyncSubjectResponse {
+                subject: subj,
+                updated_providers,
+            },
+        ))
+    }
+
+    pub async fn propose_works(
+        &self,
+        req: &ProposeWorksRequest,
+    ) -> AksResult<(ResponseMeta, ProposeWorksResponse)> {
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+        let max_depth = req.max_depth.clamp(1, 2);
+        let mut proposals = Vec::new();
+        let mut global_seen: HashSet<String> = HashSet::new();
+
+        for seed_id in req.subject_ids.iter().take(20) {
+            if global_seen.contains(seed_id) {
+                continue;
+            }
+            let Some(seed_raw) = archive.get_subject_by_aks_id(seed_id)? else {
+                continue;
+            };
+            let mut conflicts = Vec::new();
+            if seed_raw.media_type != "ANIME" {
+                conflicts.push(format!(
+                    "Seed {seed_id} is {} (only ANIME can be grouped)",
+                    seed_raw.media_type
+                ));
+                proposals.push(WorkProposal {
+                    provisional_key: aks_work_id(seed_id),
+                    members: vec![WorkProposalMember {
+                        subject_id: seed_raw.aks_id,
+                        media_type: seed_raw.media_type,
+                        format: seed_raw.format,
+                        names: seed_raw.names,
+                        reason_path: vec!["SEED".to_string()],
+                    }],
+                    conflicts,
+                    review_required: true,
+                });
+                continue;
+            }
+
+            let mut queue: VecDeque<(i64, usize, Vec<String>)> = VecDeque::new();
+            let mut visited_bgm: HashSet<i64> = HashSet::new();
+            visited_bgm.insert(seed_raw.bgm_id);
+            queue.push_back((seed_raw.bgm_id, 0, vec!["SEED".to_string()]));
+            let mut members: Vec<WorkProposalMember> = Vec::new();
+            members.push(WorkProposalMember {
+                subject_id: seed_raw.aks_id.clone(),
+                media_type: seed_raw.media_type.clone(),
+                format: seed_raw.format.clone(),
+                names: seed_raw.names.clone(),
+                reason_path: vec!["SEED".to_string()],
+            });
+            global_seen.insert(seed_raw.aks_id.clone());
+
+            while let Some((cur_bgm, depth, path)) = queue.pop_front() {
+                if depth >= max_depth {
+                    continue;
+                }
+                let rels = archive.get_subject_relations(cur_bgm, 20)?;
+                for rel in rels {
+                    if rel.subject.media_type != "ANIME" {
+                        continue;
+                    }
+                    if !is_strong_work_relation(&rel.relation_code) {
+                        continue;
+                    }
+                    let Some(next_bgm) = rel
+                        .subject
+                        .external_refs
+                        .iter()
+                        .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                        .and_then(|r| r.external_id.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if !visited_bgm.insert(next_bgm) {
+                        continue;
+                    }
+                    let mut next_path = path.clone();
+                    next_path.push(format!("{} -> {}", rel.relation_code, rel.subject.id));
+                    global_seen.insert(rel.subject.id.clone());
+                    members.push(WorkProposalMember {
+                        subject_id: rel.subject.id.clone(),
+                        media_type: rel.subject.media_type.clone(),
+                        format: rel.subject.format.clone(),
+                        names: rel.subject.names.clone(),
+                        reason_path: next_path.clone(),
+                    });
+                    if members.len() >= 30 {
+                        conflicts.push("Proposal truncated at 30 members".to_string());
+                        break;
+                    }
+                    queue.push_back((next_bgm, depth + 1, next_path));
+                }
+            }
+
+            let mut sorted_ids: Vec<&str> = members.iter().map(|m| m.subject_id.as_str()).collect();
+            sorted_ids.sort();
+            proposals.push(WorkProposal {
+                provisional_key: aks_work_id(&sorted_ids.join("|")),
+                members,
+                conflicts,
+                review_required: true,
+            });
+        }
+
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            ProposeWorksResponse { proposals },
+        ))
+    }
+}
+
+fn not_found_item(input: &crate::models::ResolveExternalRefInput) -> ResolvedExternalItem {
+    ResolvedExternalItem {
+        input: input.clone(),
+        aks_id: None,
+        entity_type: None,
+        match_status: "NOT_FOUND".to_string(),
+        summary: None,
+    }
+}
+
+fn futures_fallback_bgm_id(_registry: &Arc<dyn RegistryStore>, _subject_id: &str) -> Option<i64> {
+    None
+}

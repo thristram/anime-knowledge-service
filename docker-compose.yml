@@ -1,0 +1,22 @@
+services:
+  aks:
+    image: ghcr.io/thristram/anime-knowledge-service:latest
+    build: .
+    container_name: anime-knowledge-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AKS_HOST: 0.0.0.0
+      AKS_PORT: 4320
+      AKS_DATA_ROOT: /data
+    ports:
+      - "4320:4320"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4320/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -1,0 +1,97 @@
+# API & MCP Contract
+
+- **Default base URL**: `http://127.0.0.1:4320`
+- **Content type**: `application/json`
+- **OpenAPI 3.1 spec**: `GET /openapi.json` (unauthenticated)
+- **Auth**: `/health`, `/ready`, `/openapi.json` are public. When `AKS_AUTH_TOKEN` is set, all `/v1/*` routes require `Authorization: Bearer <token>` (mandatory when binding outside loopback).
+- **Envelope**: Domain endpoints return:
+
+```json
+{
+  "meta": {
+    "knowledgeVersion": "2026-12-26",
+    "freshness": "SNAPSHOT",
+    "redirectedFrom": "aks_subj_...",
+    "warnings": []
+  },
+  "data": {}
+}
+```
+
+`freshness` is one of `SNAPSHOT` | `CACHED_LIVE` | `LIVE_PROXY`.
+
+## Error Format
+
+```json
+{
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "Not found: Subject 'aks_subj_...' not found"
+  }
+}
+```
+
+Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFLICT`, `502 UPSTREAM_ERROR`, `503 UNAVAILABLE`, `500 INTERNAL_ERROR`.
+
+## Core DTOs
+
+- **`ExternalRef`**: `{ provider, entityType, externalId, url, mappingStatus, confidence, seasonNumber?, episodeOffset?, meta?: { originalName?, startYear? }, source? }`
+- **`LocalizedNames`**: `{ original, zh, en, aliases[] }`
+- **`ImageSet`**: `{ small?, medium?, large? }`
+- **`Subject`**: `{ id, workId, mediaType, format, names, airDate, totalEpisodes, duration, score, rank, nsfw, summary, tags[], images, officialWebsite, externalRefs[], episodes?, relations?, staff?, characters?, work? }`
+- **`Episode`**: `{ id, subjectId, episodeType, sort, epNumber, names, airDate, durationSec, description, externalRefs[] }`
+- **`Person`**: `{ id, kind, names, careers[], summary, images, externalRefs[], credits?: Page<CreditEdge>, voicedCharacters?: Page<VoicedCharacterEdge>, capabilities: { personCharactersAvailable } }`
+- **`Character`**: `{ id, names, gender, summary, images, externalRefs[], appearances?: Page<CharacterAppearanceEdge> }`
+- **`Work`**: `{ id, names, summary, firstAirYear, images, members[] }`
+
+## REST Endpoints
+
+### Health & Status
+
+| Method & Path | Description |
+| --- | --- |
+| `GET /health` | Liveness check (`{ status: "ok", service }`). |
+| `GET /ready` | Readiness check (`200` if archive & registry OK, else `503`). |
+| `GET /v1/status` | Active snapshot version, source mode, entity counts, capabilities. |
+| `GET /v1/admin/ingest/status` | Active version and last 25 ingest records. |
+| `POST /v1/admin/ingest/trigger` | Body: `{ target?: "all" \| "r2" \| "drop_folder", force?: bool }`. Spawns async ingest job and returns `{ jobId, status: "STARTED", latestVersion }`. |
+
+### Search & Entities
+
+| Method & Path | Input | Output (`data`) |
+| --- | --- | --- |
+| `POST /v1/search` | `{ query, entityTypes?: ["SUBJECT"\|"PERSON"\|"CHARACTER"\|"WORK"], mediaTypes?: ["ANIME"\|"GAME"\|"BOOK"\|"MUSIC"\|"REAL"], fallback?: "local"\|"live", limit?: 1..50 }` | `{ results: [{ entityType, id, score, source, subject?, person?, character?, work? }] }` |
+| `GET /v1/works/{workId}` | Path `workId` | `Work` |
+| `POST /v1/works/propose` | `{ subjectIds: string[] (<=20), maxDepth?: 1..2 }` | `{ proposals: [{ provisionalKey, members[], conflicts[], reviewRequired }] }` |
+| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work` or `*`), `refresh?` (`auto`\|`live`\|`none`) | `Subject` |
+| `POST /v1/subjects/batch` | `{ ids: string[] (<=200), include?: string[], refresh?: "auto"\|"live"\|"none" }` | `{ items: Record<aksId, Subject>, missing: string[], redirects: Record<oldId, newId> }` |
+| `GET /v1/subjects/{subjectId}/episodes` | Query `types?` (`MAIN,SP,OP,ED,PV,MAD,OTHER`), `refresh?` (`auto`\|`live`\|`none`) | `{ subjectId, total, episodes: Episode[] }` |
+| `GET /v1/episodes/{episodeId}` | Path `episodeId` | `Episode` |
+| `GET /v1/people/{personId}` | Query `include?` (`credits,voicedCharacters`), `mediaTypes?`, `roles?`, `limit?` (1..50), `cursor?` | `Person` |
+| `GET /v1/characters/{characterId}` | Query `include?` (`appearances`), `mediaTypes?`, `limit?` (1..50), `cursor?` | `Character` |
+
+### Cross-Source ID Resolution & Mapping Calibration
+
+| Method & Path | Input | Output (`data`) |
+| --- | --- | --- |
+| `POST /v1/resolve/external` | `{ refs: [{ provider, entityType?, externalId }], fallback?: "local"\|"live", autoCreate?: bool }` | `{ resolved: [{ input, aksId, entityType, matchStatus, summary? }] }` |
+| `PUT /v1/subjects/{subjectId}/mappings` | `{ provider, entityType, externalId, seasonNumber?, episodeOffset?, meta?, status: "MANUAL_PINNED"\|"REJECTED"\|"AUTO_VERIFIED"\|"CANDIDATE" }` | `{ subjectId, externalRefs: ExternalRef[] }` |
+| `POST /v1/subjects/{subjectId}/sync` | `{ providers?: string[], forceImages?: bool, forceEpisodes?: bool, rematchExternal?: bool }` | `{ subject: Subject, updatedProviders: string[] }` |
+
+Supported `provider` values on `resolve/external`: `bangumi`, `tmdb`, `mal`, `anilist`, `anidb`, `mikanani`, `legacy_host_subject`, `legacy_host_episode`.
+
+## Read-Only MCP Server
+
+Available via stdio (`aks mcp`, JSON-RPC 2.0 newline-delimited) and HTTP (`POST /mcp`). Protocol methods: `initialize`, `ping`, `tools/list`, `tools/call`.
+
+| Tool | Required Args | Optional Args | Returns |
+| --- | --- | --- | --- |
+| `aks_search` | `query` | `entityTypes`, `mediaTypes`, `allowLiveFallback`, `limit` (1..20) | `{ knowledgeVersion, results }` |
+| `aks_get_work` | `workId` | — | `{ knowledgeVersion, work }` |
+| `aks_get_subject` | `subjectId` | `include` (`episodes,relations,staff,characters,work`) | `{ knowledgeVersion, subject }` |
+| `aks_get_episodes` | `subjectId` | `types`, `limit` (1..100), `offset` | `{ knowledgeVersion, subjectId, total, episodes }` |
+| `aks_get_person` | `personId` | `mediaTypes`, `roles`, `includeVoicedCharacters`, `limit` (1..50), `cursor` | `{ knowledgeVersion, person }` |
+| `aks_get_character` | `characterId` | `mediaTypes`, `limit` (1..50) | `{ knowledgeVersion, character }` |
+| `aks_resolve_external_id` | `provider`, `externalId` | `entityType`, `allowLiveFallback` | `{ knowledgeVersion, found, aksId?, entityType?, matchStatus?, summary? }` |
+| `aks_propose_work` | `subjectIds` | `maxDepth` (1..2) | `{ knowledgeVersion, proposals }` |
+| `aks_get_status` | — | — | `StatusResponse` |

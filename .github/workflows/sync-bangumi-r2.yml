@@ -1,0 +1,71 @@
+name: Sync Bangumi Archive to R2
+
+on:
+  schedule:
+    # Weekly every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild and upload even if version matches"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-bangumi-r2
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Fetch Bangumi Archive, Build SQLite & Upload to R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate required R2 secrets
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          missing=""
+          [ -z "$R2_ENDPOINT" ] && missing="$missing R2_ENDPOINT"
+          [ -z "$R2_BUCKET" ] && missing="$missing R2_BUCKET"
+          [ -z "$R2_ACCESS_KEY_ID" ] && missing="$missing R2_ACCESS_KEY_ID"
+          [ -z "$R2_SECRET_ACCESS_KEY" ] && missing="$missing R2_SECRET_ACCESS_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required GitHub Actions secrets:$missing. See docs/r2-setup.md for setup instructions."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build AKS release binary
+        run: cargo build --release --locked
+
+      - name: Fetch Bangumi Archive + Fribb mappings and upload snapshot to R2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AKS_DATA_ROOT: ${{ runner.temp }}/aks-data
+          AKS_LOG: info
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.R2_PREFIX || 'aks' }}
+          R2_REGION: ${{ vars.R2_REGION || 'auto' }}
+        run: |
+          mkdir -p "$AKS_DATA_ROOT"
+          ./target/release/aks ingest fetch-bangumi --upload-r2 | tee "$RUNNER_TEMP/sync-output.txt"
+          {
+            echo "### Bangumi Archive → R2 Sync"
+            echo ""
+            echo '```text'
+            cat "$RUNNER_TEMP/sync-output.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

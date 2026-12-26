@@ -1,0 +1,85 @@
+# Architecture
+
+## System Components
+
+```text
+src/
+├── main.rs            # CLI entry point (serve, mcp, ingest, doctor)
+├── lib.rs             # Module exports
+├── config.rs          # Env configuration & loopback auth validation
+├── error.rs           # Structured HTTP error mapping
+├── identity.rs        # Deterministic UUIDv5 base32 IDs + legacy Host ID translator
+├── models.rs          # Standardized DTOs (utoipa OpenAPI 3.1 schemas)
+├── service.rs         # Core domain logic (merge precedence, batch, works, live cache)
+├── api.rs             # Axum router, Bearer auth middleware, OpenAPI, HTTP /mcp
+├── mcp.rs             # Read-only JSON-RPC 2.0 MCP server (stdio + HTTP)
+├── bangumi/
+│   ├── codetables.rs  # Deterministic numeric -> enum decoders (UNKNOWN_<code> fallback)
+│   └── infobox.rs     # Wiki infobox parser (aliases, names, date, eps, website)
+├── db/
+│   ├── mod.rs         # Text normalization & duration parser
+│   ├── archive.rs     # Read-only snapshot SQLite (FTS5 + name_lookup + bidirectional graph)
+│   └── registry.rs    # RegistryStore trait + SQLite WAL implementation
+├── ingest/
+│   └── bangumi.rs     # JSONL -> archive.db builder + GitHub Release/Fribb downloader
+├── snapshot/
+│   ├── r2.rs          # AWS SigV4 R2 client + zstd + SHA256 verification
+│   └── manager.rs     # Atomic active.json swap, drop-folder, and R2 sync orchestration
+└── providers/
+    ├── guard.rs       # Per-provider rate limiter + circuit breaker
+    ├── bangumi.rs     # Bangumi API v0 + next.bgm.tv/p1 image fallback
+    ├── tmdb.rs        # TMDB API v3 TV/Movie search & details
+    ├── mal.rs         # Jikan v4 (MAL) rate-limited search
+    └── matcher.rs     # 3-tier matching & PREQUEL-chain season/offset inference
+```
+
+## Dual SQLite Storage Design
+
+Separating immutable catalog data from mutable operational state gives us atomic zero-downtime weekly refreshes and keeps cloud database costs near zero.
+
+### 1. `archive.db` (Read-Only Snapshot)
+Built offline (locally or in GitHub Actions), compressed with `zstd`, and atomically swapped via `active.json`.
+
+| Table | Purpose |
+| --- | --- |
+| `meta` | `schema_version`, `version`, `built_at`, `person_characters_available` |
+| `subjects` | All 5 media types (normalized metadata, top 20 tags, summary ≤ 2000 chars; no raw `infobox`) |
+| `episodes` | 100% of `ANIME` & `REAL` episodes (`MUSIC` tracks skipped) |
+| `persons` | Individuals, companies, and groups |
+| `characters` | Characters, mecha, organizations |
+| `subject_relations` | Subject↔Subject edges with reverse index |
+| `subject_persons` | Subject↔Person staff edges with reverse index |
+| `subject_characters` | Subject↔Character edges with reverse index |
+| `person_characters` | Optional VA→Character→Subject edges (when present in archive) |
+| `community_mappings` | `Fribb/anime-lists` BGM↔MAL/AniList/AniDB/TMDB mappings |
+| `name_lookup` | B-tree index on normalized titles/aliases (serves 1–2 char queries & boosts exact hits) |
+| `subjects_fts` / `persons_fts` / `characters_fts` | SQLite FTS5 `trigram` virtual tables for ≥ 3 char substring search |
+
+### 2. `registry.db` (Read-Write WAL via `RegistryStore` trait)
+Only stores small mutable deltas so the entire dynamic store stays well under free-tier Postgres limits (1 GB) when swapped to Neon in production.
+
+| Table | Purpose |
+| --- | --- |
+| `external_refs` | Cross-source mappings (`MANUAL_PINNED`, `REJECTED`, `AUTO_VERIFIED`, `CANDIDATE`) |
+| `entity_redirects` | Merged `old_aks_id -> new_aks_id` pointers (followed up to 8 hops) |
+| `works` / `work_members` | Confirmed Work groupings (separate from archive snapshots) |
+| `live_subjects` / `live_episodes` | TTL-cached Bangumi live proxy responses & cover images |
+| `negative_cache` | TTL cache preventing repeated upstream hits on 404/unavailable items |
+| `ingest_history` | Audit trail of local, `local+r2`, and `r2` activations and failures |
+
+## External Reference Merge Precedence
+
+When merging archive snapshot refs, community mappings, live matches, and manual overrides for the same `(provider, entityType)`:
+
+1. `MANUAL_PINNED` (rank 100) — **Always wins**, never overwritten by automated jobs.
+2. `REJECTED` (rank 95) — Suppresses matching automatic candidate from surfacing.
+3. `AUTO_VERIFIED` (rank 60) — Community mappings & high-confidence (≥ 0.85) API matches.
+4. `CANDIDATE` (rank 30) — Lower-confidence suggestions awaiting confirmation.
+
+Filtered responses omit `REJECTED` entries from `externalRefs`.
+
+## Failure & Degradation Model
+
+- **Upstream provider failure**: `ProviderGuard` tracks consecutive failures per provider. After `PROVIDER_FAILURE_THRESHOLD` failures, the circuit breaker opens for `PROVIDER_OPEN_SECONDS`, failing open to local SQLite with a warning instead of stalling requests.
+- **Missing `person-characters`**: Never guessed from `subject-persons`. Responses explicitly report `capabilities.personCharactersAvailable: false`.
+- **Snapshot ingest failure**: Build happens in `staging/`, validated with `PRAGMA quick_check` and non-empty FTS5 check. On failure (or R2 SHA256 mismatch), the staging file is deleted, `FAILED` is logged in `ingest_history`, and the existing `active.json` snapshot continues serving.
