@@ -2,6 +2,8 @@
 
 Planned improvements beyond the initial M1–M3 release. Items are ordered roughly by production priority.
 
+> Completed items (`BL-2`, `BL-9`) have been moved to [`completed-backlog.md`](completed-backlog.md).
+
 ## BL-1 — `PostgresRegistryStore` (Shared Multi-Node Registry on Neon Postgres)
 
 **Problem**  
@@ -16,29 +18,6 @@ Every AKS node already generates **100% identical `aks_*` IDs** via deterministi
 **Done when**
 - Multiple stateless AKS replicas share the same `MANUAL_PINNED` overrides, `works`, and `entity_redirects` with zero domain or API changes.
 - Automated integration test exercises `PostgresRegistryStore` against the full `RegistryStore` contract.
-
----
-
-## BL-2 — Materialized `Work` Aggregation & `Character -> Work` Attribution *(Implemented)*
-
-> **Status**: Implemented in schema v2 (`src/db/archive.rs`, `src/ingest/bangumi.rs`, `src/db/registry.rs`, `src/service.rs`, `src/api.rs`, `src/mcp.rs`). See [ADR 0004](adr/0004-offline-work-materialization-and-character-attribution.md).
-
-**Problem**  
-Bangumi models each season, movie, and OVA as an independent subject (e.g., *A Certain Scientific Railgun*, *Railgun S*, *Railgun T*, and OVAs), and characters also appear across manga spinoffs and sibling series (*A Certain Magical Index*). Downstream consumers such as `kita-platform` need Work-level groupings and clear prominence signals instead of flat subject lists.
-
-**Plan**
-- Persist confirmed `Work` groupings in `RegistryStore` (`works` / `work_members`), aggregating TV seasons, movies, and OVAs linked by strong anime relations (`PREQUEL`, `SEQUEL`, `SUMMARY`, `FULL_STORY`, `SIDE_STORY`, `MAIN_STORY`, `ALTERNATIVE_VERSION`) under one canonical display title (defaulting to the earliest main entry, overridable manually).
-- Keep sibling series linked only by `SPINOFF`, `SAME_SETTING`, or `ADAPTATION` (e.g., *Index* vs *Railgun*, or manga spinoffs) as separate Works.
-- Add `workAppearances` on `Character` (and `workCredits` on `Person`), grouped by `aks_work_*`, supporting `mediaTypes` (e.g., `ANIME`) and `roles` (e.g., `MAIN,SUPPORTING`) filters to exclude manga spinoffs or cameos when requested.
-- Expose deterministic prominence signals per Work appearance without hiding objective appearances:
-  - `highestRole` (`MAIN` > `SUPPORTING` > `CAMEO` > `OTHER`)
-  - `animeMemberCount` / `appearanceCount` within the Work
-  - `isPrimaryWork` (deterministic candidate, overridable via `MANUAL_PINNED` in registry)
-- Expose these signals through both REST and read-only MCP tools so `kita-platform`'s Resolution Agent can resolve context-dependent attributions (e.g., an *Index*-themed panel mentioning Mikoto Misaka) while UI displays without context can fall back to the primary Work.
-
-**Done when**
-- Querying Mikoto Misaka with `mediaTypes=ANIME&roles=MAIN,SUPPORTING` groups S1/S/T/OVAs into one `Railgun` Work entry alongside separate `Index` Work entry with objective prominence metadata.
-- Manual `primaryWork` pin survives Archive snapshot rebuilds.
 
 ---
 
@@ -95,17 +74,27 @@ Future iOS and macOS native clients require a cloud-hosted backend for personal 
 ## BL-6 — Upgrade `AnimeReactDownloadHelper` (Next.js BFF + `thristram-auth` OIDC + Local File Adapter)
 
 **Problem**  
-`AnimeReactDownloadHelper` currently sends a hardcoded `Customer-Id: 60000215` header, talks only to AHS, and cannot keep `AKS_AUTH_TOKEN` out of browser JS if calling AKS directly.
+`AnimeReactDownloadHelper` currently sends a hardcoded `Customer-Id: 60000215` header, talks only to AHS (which still fails with `ECONNREFUSED 127.0.0.1:4320` if AHS is not pointed at the TrueNAS AKS), and cannot keep `AKS_AUTH_TOKEN` out of browser JS if calling AKS directly. In addition, user collections already exceed 200 items (e.g., 290 IDs), exceeding AKS's per-request `POST /v1/subjects/batch` limit of 200.
 
-**Plan**
-- Integrate `thristram-auth` OIDC login (`openid-client`, keeping the `client_secret_post` compatibility note for `thristram-auth` 1.6.x) with HttpOnly session cookies.
-- Add Next.js server-side BFF routes (`src/app/api/*`) that call AKS (keeping `AKS_AUTH_TOKEN` server-side) and cloud AHS (forwarding the user's OAuth token), joining public metadata with personal preferences by `aksSubjectId`.
+**Plan (Split into 2 Phases)**
+
+### BL-6a — Next.js Server-Side BFF Direct to AKS (Unblocks DownloadHelper First)
+- Add Next.js server-side BFF routes (`src/app/api/aks/*`) calling AKS directly with server-side `AKS_BASE_URL` / `AKS_AUTH_TOKEN`:
+  - `POST /v1/search`
+  - `POST /v1/subjects/batch` (with automatic **≤ 200 ID chunking** and merged response)
+  - `GET /v1/subjects/{id}/episodes`
+  - `PUT /v1/subjects/{id}/mappings`
+- Refactor `AnimeReactDownloadHelper` to fetch anime metadata/search/episodes directly through its Next.js BFF and join with AHS personal preferences/collection records by `aksSubjectId`.
+- Support resolving legacy numeric Host IDs via `POST /v1/resolve/external` only if needed during transition before MongoDB migration runs.
+
+### BL-6b — `thristram-auth` OIDC Login & Local File Adapter
+- Integrate `thristram-auth` OIDC login (`openid-client`, keeping the `client_secret_post` compatibility note for `thristram-auth` 1.6.x) with HttpOnly session cookies, removing hardcoded `Customer-Id: 60000215`.
+- Forward the user's OAuth token to cloud AHS (paired with `BL-5`).
 - Move local directory scanning and `rclone` move/rename execution behind an isolated local file adapter (used when Next.js runs on NAS/Mac, and later paired with or superseded by a native macOS Swift client).
 
 **Done when**
-- No `AKS_AUTH_TOKEN` or hardcoded `Customer-Id` exists in browser bundles.
-- Web UI loads personal watch state from cloud AHS and metadata/search from AKS seamlessly.
-- Local file scanning and `rclone` workflows work through the isolated Next.js server adapter.
+- **BL-6a**: DownloadHelper renders anime lists (including > 200 IDs), search, and episodes directly from AKS via Next.js BFF with zero `AKS_AUTH_TOKEN` in browser bundles.
+- **BL-6b**: No hardcoded `Customer-Id` exists; login uses `thristram-auth`; local file scanning and `rclone` workflows run through the isolated Next.js server adapter.
 
 ---
 
@@ -136,23 +125,3 @@ Live sync run `#52043990882` revealed that upstream `Fribb/anime-lists` `anime-l
 
 **Done when**
 - Weekly R2 snapshots populate non-zero offline `community_mappings` linking Bangumi IDs to TMDB/MAL/AniList IDs.
-
----
-
-## BL-9 — Search Latency, Romaji Name Normalization, Work Root Selection & Official Bangumi Position Tables *(Implemented)*
-
-> **Status**: Implemented in `src/bangumi/codetables.rs`, `src/db/mod.rs`, `src/db/archive.rs`, and `src/ingest/bangumi.rs`. See [ADR 0005](adr/0005-search-latency-romaji-normalization-and-codetables.md).
-
-**Problem**  
-The *CloverWorks Industry Panel* stress test on the 724k-subject snapshot revealed:
-1. *Bocchi the Rock!* elected its 2024 recap movie (`Re:`) as canonical Work root instead of 2022 TV S1.
-2. Common anime staff positions (`67`, `87`, `84`, `56`, `42`, `125`) rendered as `Unknown (<code>)`.
-3. Western-order English Romaji names (`Mai Sakurajima`, `Sakuta Azusagawa`, `Honoka Kato`) missed Japanese-order / long-vowel Bangumi aliases (`Sakurajima Mai`, `Azusagawa Sakuta`, `Katou Honoka`).
-4. Search averaged ~400 ms per request due to `WHERE norm_text = ?1 OR norm_text LIKE ?2` scanning `name_lookup`.
-
-**Tasks**
-- [x] Fix Work root election to deprioritize `SUMMARY`/`SIDE_STORY` entries and only count earlier-aired prequels.
-- [x] Import all 296 official `bangumi/common/subject_staffs.yml` position codes across Anime, Game, Book, Music, and Real.
-- [x] Add query-time 2-word Romaji reversal + long-vowel folding/expansion and ingest-time folded `name_lookup` indexing for `PERSON`/`CHARACTER`.
-- [x] Replace `OR LIKE` scan with exact B-tree lookup + exclusive upper-bound range scan + FTS5 short-circuiting.
-- [x] Add unit tests, integration test (`bl9_search_romaji_codetables_and_work_root_selection`), and re-benchmark against the live 724k-subject archive.

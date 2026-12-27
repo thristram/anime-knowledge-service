@@ -97,7 +97,8 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 9 MCP tools |
 | [Postman Collection](docs/postman/anime-knowledge-service.postman_collection.json) | Importable Postman v2.1 collection covering all AKS REST & HTTP MCP APIs |
 | [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
-| [Backlog](docs/backlog.md) | Future milestones (Postgres RegistryStore, Work attribution, M4) |
+| [Backlog](docs/backlog.md) | Active planned milestones (Postgres RegistryStore, AHS/DownloadHelper, M4, auth layering) |
+| [Completed Backlog](docs/completed-backlog.md) | Completed backlog items moved out of the active queue (`BL-2`, `BL-9`) |
 | [Cloudflare R2 Setup](docs/r2-setup.md) | Bucket, scoped token, GitHub secrets, verification, and rollback |
 | [Setup & Automation](docs/setup-and-automation.md) | GitHub Actions weekly sync, GHCR Docker builds, NAS & cloud deploy |
 | [ADR 0001](docs/adr/0001-standalone-rust-zero-llm.md) | Standalone Rust service with zero LLM dependency |
