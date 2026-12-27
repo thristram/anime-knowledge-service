@@ -3,6 +3,7 @@
 - **Default base URL**: `http://127.0.0.1:4320`
 - **Content type**: `application/json`
 - **OpenAPI 3.1 spec**: `GET /openapi.json` (unauthenticated)
+- **Postman collection**: [`docs/postman/anime-knowledge-service.postman_collection.json`](postman/anime-knowledge-service.postman_collection.json) (covers all 21 REST & HTTP MCP endpoints with auto-chained ID variables)
 - **Auth**: `/health`, `/ready`, `/openapi.json` are public. When `AKS_AUTH_TOKEN` is set, all `/v1/*` routes require `Authorization: Bearer <token>` (mandatory when binding outside loopback).
 - **Envelope**: Domain endpoints return:
 

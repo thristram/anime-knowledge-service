@@ -1,0 +1,1095 @@
+{
+  "info": {
+    "name": "Anime Knowledge Service (AKS)",
+    "description": "Complete Postman v2.1 collection covering all AKS REST endpoints (health, search, subjects, episodes, works, people, characters, external resolution, admin/ingest) and JSON-RPC 2.0 HTTP MCP tools.\n\nQuickstart:\n1. Set collection variable `base_url` (default: http://192.168.1.253:4320).\n2. Set collection variable `aks_auth_token` to your AKS_AUTH_TOKEN.\n3. Run `Health & Discovery -> Readiness` and then `Search` or `External ID Resolution -> Resolve External IDs` — test scripts automatically populate `subject_id`, `work_id`, `episode_id`, `person_id`, and `character_id` for downstream requests.\n\nNote: `POST /v1/search` is POST (not GET). Mutation requests (`PUT`, `POST /v1/admin/ingest/trigger`) modify registry/snapshot state.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{aks_auth_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://192.168.1.253:4320",
+      "type": "string"
+    },
+    {
+      "key": "aks_auth_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "subject_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "work_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "episode_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "person_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "character_id",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health & Discovery",
+      "item": [
+        {
+          "name": "Health Check (Liveness)",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/health",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "health"
+              ]
+            },
+            "description": "Public liveness check. Returns `{ status: \"ok\", service }`."
+          }
+        },
+        {
+          "name": "Readiness Check",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/ready",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "ready"
+              ]
+            },
+            "description": "Public readiness check. Returns 200 when archive DB & registry DB are healthy and active, else 503."
+          }
+        },
+        {
+          "name": "OpenAPI 3.1 Spec",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/openapi.json",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openapi.json"
+              ]
+            },
+            "description": "Public OpenAPI 3.1 JSON specification generated from Rust handlers."
+          }
+        },
+        {
+          "name": "Service Status & Entity Counts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "status"
+              ]
+            },
+            "description": "Returns active snapshot version, snapshot source mode, entity counts (works, subjects, episodes, persons, characters, etc.), and configured capabilities."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Search",
+      "item": [
+        {
+          "name": "Search Subjects (咒术回战)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const hit = (json.data?.results || []).find(r => r.entityType === 'SUBJECT');",
+                  "if (hit?.id) {",
+                  "  pm.collectionVariables.set('subject_id', hit.id);",
+                  "  console.log('Saved subject_id:', hit.id);",
+                  "}",
+                  "if (hit?.subject?.workId) {",
+                  "  pm.collectionVariables.set('work_id', hit.subject.workId);",
+                  "  console.log('Saved work_id:', hit.subject.workId);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"咒术回战\",\n  \"entityTypes\": [\"SUBJECT\"],\n  \"mediaTypes\": [\"ANIME\"],\n  \"fallback\": \"local\",\n  \"limit\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Local snapshot search for anime subjects. Auto-saves `subject_id` and `work_id`."
+          }
+        },
+        {
+          "name": "Search Works (某科学的超电磁炮)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const hit = (json.data?.results || []).find(r => r.entityType === 'WORK');",
+                  "if (hit?.id) {",
+                  "  pm.collectionVariables.set('work_id', hit.id);",
+                  "  console.log('Saved work_id:', hit.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"某科学的超电磁炮\",\n  \"entityTypes\": [\"WORK\"],\n  \"mediaTypes\": [\"ANIME\"],\n  \"fallback\": \"local\",\n  \"limit\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Search offline-materialized Work groupings (BL-2). Auto-saves `work_id`."
+          }
+        },
+        {
+          "name": "Search Characters (御坂美琴)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const hit = (json.data?.results || []).find(r => r.entityType === 'CHARACTER');",
+                  "if (hit?.id) {",
+                  "  pm.collectionVariables.set('character_id', hit.id);",
+                  "  console.log('Saved character_id:', hit.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"御坂美琴\",\n  \"entityTypes\": [\"CHARACTER\"],\n  \"fallback\": \"local\",\n  \"limit\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Search canonical characters. Auto-saves `character_id`."
+          }
+        },
+        {
+          "name": "Search People (佐藤利奈)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const hit = (json.data?.results || []).find(r => r.entityType === 'PERSON');",
+                  "if (hit?.id) {",
+                  "  pm.collectionVariables.set('person_id', hit.id);",
+                  "  console.log('Saved person_id:', hit.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"佐藤利奈\",\n  \"entityTypes\": [\"PERSON\"],\n  \"fallback\": \"local\",\n  \"limit\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Search people, voice actors, companies, or groups. Auto-saves `person_id`."
+          }
+        },
+        {
+          "name": "Search with Live Fallback",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"葬送的芙莉莲\",\n  \"entityTypes\": [\"WORK\", \"SUBJECT\"],\n  \"mediaTypes\": [\"ANIME\"],\n  \"fallback\": \"live\",\n  \"limit\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "search"
+              ]
+            },
+            "description": "Searches local archive first and falls back to live external provider proxy (`fallback: \"live\"`) if insufficient local hits."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Subjects & Episodes",
+      "item": [
+        {
+          "name": "Get Subject by ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const eps = json.data?.episodes || [];",
+                  "if (eps[0]?.id) {",
+                  "  pm.collectionVariables.set('episode_id', eps[0].id);",
+                  "  console.log('Saved episode_id:', eps[0].id);",
+                  "}",
+                  "if (json.data?.workId) {",
+                  "  pm.collectionVariables.set('work_id', json.data.workId);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/subjects/{{subject_id}}?include=episodes,relations,staff,characters,work&refresh=auto",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "subjects",
+                "{{subject_id}}"
+              ],
+              "query": [
+                {
+                  "key": "include",
+                  "value": "episodes,relations,staff,characters,work"
+                },
+                {
+                  "key": "refresh",
+                  "value": "auto",
+                  "description": "auto | live | snapshot"
+                }
+              ]
+            },
+            "description": "Fetch full canonical subject with optional includes. Auto-saves `episode_id` and `work_id`."
+          }
+        },
+        {
+          "name": "Batch Get Subjects",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ids\": [\"{{subject_id}}\"],\n  \"include\": [\"episodes\", \"work\"],\n  \"refresh\": \"auto\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/subjects/batch",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "subjects",
+                "batch"
+              ]
+            },
+            "description": "Bulk lookup up to multiple AKS subject IDs. Returns `{ items, missing, redirects }`."
+          }
+        },
+        {
+          "name": "Get Subject Episodes",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const eps = json.data?.episodes || [];",
+                  "if (eps[0]?.id) {",
+                  "  pm.collectionVariables.set('episode_id', eps[0].id);",
+                  "  console.log('Saved episode_id:', eps[0].id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/subjects/{{subject_id}}/episodes?types=MAIN,SP&refresh=auto",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "subjects",
+                "{{subject_id}}",
+                "episodes"
+              ],
+              "query": [
+                {
+                  "key": "types",
+                  "value": "MAIN,SP",
+                  "description": "MAIN, SP, OP, ED, PV, MAD, OTHER"
+                },
+                {
+                  "key": "refresh",
+                  "value": "auto"
+                }
+              ]
+            },
+            "description": "List episodes for a subject filtered by episode type. Auto-saves the first `episode_id`."
+          }
+        },
+        {
+          "name": "Get Episode by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/episodes/{{episode_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "episodes",
+                "{{episode_id}}"
+              ]
+            },
+            "description": "Fetch a single episode by canonical `aks_ep_*` ID."
+          }
+        },
+        {
+          "name": "Upsert Subject Mapping (MANUAL_PINNED)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"tmdb\",\n  \"entityType\": \"tv\",\n  \"externalId\": \"95479\",\n  \"seasonNumber\": 1,\n  \"episodeOffset\": 0,\n  \"meta\": {\n    \"originalName\": \"呪術廻戦\",\n    \"startYear\": 2020\n  },\n  \"status\": \"MANUAL_PINNED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/subjects/{{subject_id}}/mappings",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "subjects",
+                "{{subject_id}}",
+                "mappings"
+              ]
+            },
+            "description": "Pin or update an external provider ID mapping (`tmdb`, `mikanani`, `mal`, `anilist`, `anidb`, `bangumi`) in registry.db. Status: `MANUAL_PINNED` | `AUTO_VERIFIED` | `CANDIDATE` | `REJECTED`. Note: mutates registry state."
+          }
+        },
+        {
+          "name": "Sync Subject from Live Providers",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providers\": [\"bangumi\", \"tmdb\", \"jikan\"],\n  \"forceImages\": true,\n  \"forceEpisodes\": false,\n  \"rematchExternal\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/subjects/{{subject_id}}/sync",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "subjects",
+                "{{subject_id}}",
+                "sync"
+              ]
+            },
+            "description": "Force-refresh metadata, cover images, episodes, or external cross-source matches via configured live providers."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Works (BL-2)",
+      "item": [
+        {
+          "name": "Get Work by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/works/{{work_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "works",
+                "{{work_id}}"
+              ]
+            },
+            "description": "Fetch a canonical Work grouping and all its member subjects (seasons, movies, OVAs)."
+          }
+        },
+        {
+          "name": "Propose Work Groupings",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subjectIds\": [\"{{subject_id}}\"],\n  \"maxDepth\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/works/propose",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "works",
+                "propose"
+              ]
+            },
+            "description": "Read-only proposal traversing strong anime relations from seed `aks_subj_*` IDs (maxDepth 1 or 2)."
+          }
+        },
+        {
+          "name": "Upsert Work Override (MANUAL_PINNED)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"names\": {\n    \"original\": \"とある科学の超電磁砲\",\n    \"zh\": \"某科学的超电磁炮\",\n    \"en\": \"A Certain Scientific Railgun\",\n    \"aliases\": [\"超炮\"]\n  },\n  \"summary\": \"Optional manual override summary.\",\n  \"firstAirYear\": 2009,\n  \"memberSubjectIds\": [\"{{subject_id}}\"],\n  \"canonicalRootSubjectId\": \"{{subject_id}}\",\n  \"status\": \"MANUAL_PINNED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/works/{{work_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "works",
+                "{{work_id}}"
+              ]
+            },
+            "description": "Manually create or override a Work grouping in registry.db. Mutates registry state."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. People & Characters (BL-2)",
+      "item": [
+        {
+          "name": "Get Person by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/people/{{person_id}}?include=credits,workCredits,voicedCharacters&mediaTypes=ANIME,GAME&limit=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "people",
+                "{{person_id}}"
+              ],
+              "query": [
+                {
+                  "key": "include",
+                  "value": "credits,workCredits,voicedCharacters"
+                },
+                {
+                  "key": "mediaTypes",
+                  "value": "ANIME,GAME"
+                },
+                {
+                  "key": "roles",
+                  "value": "",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "cursor",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Fetch a person, voice actor, or studio with paginated credits, Work-grouped credits (BL-2), and voiced characters."
+          }
+        },
+        {
+          "name": "Get Character by ID (Work Attribution)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/characters/{{character_id}}?include=appearances,workAppearances&mediaTypes=ANIME&roles=MAIN,SUPPORTING&limit=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "characters",
+                "{{character_id}}"
+              ],
+              "query": [
+                {
+                  "key": "include",
+                  "value": "appearances,workAppearances"
+                },
+                {
+                  "key": "mediaTypes",
+                  "value": "ANIME"
+                },
+                {
+                  "key": "roles",
+                  "value": "MAIN,SUPPORTING"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "cursor",
+                  "value": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Fetch character details with `primaryWork`, `primaryWorkSource`, raw subject `appearances`, and BL-2 Work-grouped `workAppearances` with prominence scores."
+          }
+        },
+        {
+          "name": "Pin Character Primary Work (MANUAL_PINNED)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"workId\": \"{{work_id}}\",\n  \"status\": \"MANUAL_PINNED\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/characters/{{character_id}}/primary-work",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "characters",
+                "{{character_id}}",
+                "primary-work"
+              ]
+            },
+            "description": "Override a character's primary Work in registry.db (survives archive snapshot rebuilds). Mutates registry state."
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. External ID Resolution",
+      "item": [
+        {
+          "name": "Resolve External IDs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "for (const item of json.data?.resolved || []) {",
+                  "  if (item.aksId && item.entityType === 'SUBJECT' && !pm.collectionVariables.get('subject_id')) {",
+                  "    pm.collectionVariables.set('subject_id', item.aksId);",
+                  "  }",
+                  "  if (item.aksId && item.entityType === 'CHARACTER' && !pm.collectionVariables.get('character_id')) {",
+                  "    pm.collectionVariables.set('character_id', item.aksId);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refs\": [\n    {\n      \"provider\": \"bangumi\",\n      \"entityType\": \"subject\",\n      \"externalId\": \"294993\"\n    },\n    {\n      \"provider\": \"bangumi\",\n      \"entityType\": \"character\",\n      \"externalId\": \"3575\"\n    },\n    {\n      \"provider\": \"legacy_host_subject\",\n      \"externalId\": \"294993\"\n    }\n  ],\n  \"fallback\": \"local\",\n  \"autoCreate\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/resolve/external",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "resolve",
+                "external"
+              ]
+            },
+            "description": "Batch resolve external IDs (`bangumi`, `tmdb`, `mal`, `anilist`, `anidb`, `mikanani`, `legacy_host_subject`, `legacy_host_episode`) to canonical AKS IDs."
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Admin / Ingest",
+      "item": [
+        {
+          "name": "Get Ingest Status & History",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/admin/ingest/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "admin",
+                "ingest",
+                "status"
+              ]
+            },
+            "description": "Returns active snapshot version and the last 25 ingest/sync history records."
+          }
+        },
+        {
+          "name": "Trigger Snapshot Ingest / R2 Sync",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"target\": \"r2\",\n  \"force\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/admin/ingest/trigger",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "admin",
+                "ingest",
+                "trigger"
+              ]
+            },
+            "description": "Spawns an async snapshot sync job (`target`: `all` | `r2` | `drop_folder`)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. MCP (JSON-RPC 2.0 HTTP)",
+      "item": [
+        {
+          "name": "MCP initialize",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"method\": \"initialize\",\n  \"params\": {\n    \"protocolVersion\": \"2024-11-05\",\n    \"capabilities\": {},\n    \"clientInfo\": {\n      \"name\": \"postman\",\n      \"version\": \"1.0.0\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            },
+            "description": "MCP handshake. Note: currently unauthenticated in server router (tracked in BL-7)."
+          }
+        },
+        {
+          "name": "MCP tools/list",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 2,\n  \"method\": \"tools/list\",\n  \"params\": {}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            },
+            "description": "Lists all 9 read-only AKS MCP tools and their input schemas."
+          }
+        },
+        {
+          "name": "MCP tools/call — aks_search",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 3,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"aks_search\",\n    \"arguments\": {\n      \"query\": \"咒术回战\",\n      \"entityTypes\": [\"WORK\", \"SUBJECT\"],\n      \"mediaTypes\": [\"ANIME\"],\n      \"allowLiveFallback\": false,\n      \"limit\": 5\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            }
+          }
+        },
+        {
+          "name": "MCP tools/call — aks_get_character (groupByWork)",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 4,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"aks_get_character\",\n    \"arguments\": {\n      \"characterId\": \"{{character_id}}\",\n      \"mediaTypes\": [\"ANIME\"],\n      \"roles\": [\"MAIN\", \"SUPPORTING\"],\n      \"groupByWork\": true,\n      \"limit\": 10\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            }
+          }
+        },
+        {
+          "name": "MCP tools/call — aks_get_status",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 5,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"aks_get_status\",\n    \"arguments\": {}\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

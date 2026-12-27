@@ -95,6 +95,7 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [Requirements](docs/requirements.md) | Functional (`FR-1`–`FR-8`) and non-functional requirements |
 | [Architecture](docs/architecture.md) | Dual SQLite design, retention rules, precedence, and degradation |
 | [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 9 MCP tools |
+| [Postman Collection](docs/postman/anime-knowledge-service.postman_collection.json) | Importable Postman v2.1 collection covering all AKS REST & HTTP MCP APIs |
 | [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
 | [Backlog](docs/backlog.md) | Future milestones (Postgres RegistryStore, Work attribution, M4) |
 | [Cloudflare R2 Setup](docs/r2-setup.md) | Bucket, scoped token, GitHub secrets, verification, and rollback |
