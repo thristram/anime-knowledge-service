@@ -1,12 +1,21 @@
-# Self-contained Docker Compose example for NAS (Synology Container Manager,
-# Unraid, QNAP), Portainer, Dockge, or single-host Docker.
+# Self-contained Docker Compose example for TrueNAS SCALE, UGREEN (UGOS Pro),
+# Synology Container Manager, Portainer, Dockge, or single-host Docker.
 # No local `build:` or separate `.env` file is required.
 # Replace placeholder values below before deploying.
+#
+# GHCR private image note:
+#   If this repo is private, either change the GHCR package visibility to Public
+#   (GitHub -> Packages -> anime-knowledge-service -> Package settings) or run
+#   `docker login ghcr.io` on the NAS with a PAT having `read:packages`.
 services:
   aks:
     image: ghcr.io/thristram/anime-knowledge-service:latest
     container_name: anime-knowledge-service
     restart: unless-stopped
+    # Container defaults to UID:GID 1000:1000 (usually matches UGREEN UGOS Pro).
+    # TrueNAS SCALE: uncomment below to match the default `apps` user (568:568),
+    # or chown the dataset to 1000:1000.
+    # user: "568:568"
     environment:
       # Server
       AKS_HOST: 0.0.0.0
@@ -36,8 +45,12 @@ services:
     ports:
       - "4320:4320"
     volumes:
-      # Stores active.json, archive.db, and persistent registry.db.
-      # Example NAS path: /volume1/docker/aks/data:/data
+      # Stores active.json, archive.db (~2-3 GB uncompressed), and persistent registry.db.
+      # Ensure at least 5 GB free space on the target path.
+      # TrueNAS SCALE (must be an absolute ZFS dataset path):
+      #   - /mnt/<pool>/apps/aks/data:/data
+      # UGREEN UGOS Pro:
+      #   - /volume1/docker/aks/data:/data
       - ./data:/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4320/health"]
