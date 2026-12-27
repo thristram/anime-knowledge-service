@@ -118,6 +118,7 @@ impl AksService {
                 SnapshotSourceMode::Local => "local".to_string(),
                 SnapshotSourceMode::R2 => "r2".to_string(),
             },
+            registry_backend: self.registry.backend_name().to_string(),
             counts,
             last_archive_sync_at,
             capabilities: Capabilities {

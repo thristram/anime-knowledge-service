@@ -25,6 +25,9 @@ services:
       AKS_AUTH_TOKEN: "replace-with-at-least-32-random-chars"
       AKS_DATA_ROOT: /data
       AKS_LOG: info
+      # Optional shared registry Postgres (e.g. Neon pooled connection string).
+      # Leave commented to store mutable MANUAL_PINNED mappings in /data/registry.db.
+      # REGISTRY_DB_URL: "postgresql://user:pass@ep-xxx-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
 
       # Snapshot source (pull pre-built zstd archive.db from Cloudflare R2)
       SNAPSHOT_SOURCE: r2

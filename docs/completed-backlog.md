@@ -4,6 +4,17 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## BL-1 — `PostgresRegistryStore` (Shared Multi-Node Registry on Neon Postgres) *(Implemented & Verified)*
+
+> **Status**: Implemented in `src/db/postgres_registry.rs`, `src/db/registry.rs`, `src/config.rs`, and `src/main.rs` (`aks registry export/import/export-http`). Verified live against Neon Postgres project `aks-registry` (`square-sound-18702099`, `aws-us-east-2`, Postgres 18). See [ADR 0006](adr/0006-postgres-registry-store.md).
+
+- Added optional `sqlx` (pure Rust `tls-rustls`, `statement_cache_capacity(0)` for Neon PgBouncer pooler) backend behind `RegistryStore`, selected via `REGISTRY_DB_URL`.
+- Added idempotent `updated_by` column across curated tables (`external_refs`, `entity_redirects`, `works`, `character_work_pins`) in both SQLite and Postgres.
+- Added `registryBackend` to `GET /v1/status` and CLI migration commands (`aks registry export`, `aks registry import`, `aks registry export-http`).
+- Passed full `RegistryStore` Postgres contract test live on Neon and imported all 525 `MANUAL_PINNED` mappings (`mikanani: 275`, `tmdb: 250`).
+
+---
+
 ## BL-2 — Materialized `Work` Aggregation & `Character -> Work` Attribution *(Implemented)*
 
 > **Status**: Implemented in schema v2 (`src/db/archive.rs`, `src/ingest/bangumi.rs`, `src/db/registry.rs`, `src/service.rs`, `src/api.rs`, `src/mcp.rs`). See [ADR 0004](adr/0004-offline-work-materialization-and-character-attribution.md).
@@ -24,6 +35,17 @@ Bangumi models each season, movie, and OVA as an independent subject (e.g., *A C
 **Done when**
 - Querying Mikoto Misaka with `mediaTypes=ANIME&roles=MAIN,SUPPORTING` groups S1/S/T/OVAs into one `Railgun` Work entry alongside separate `Index` Work entry with objective prominence metadata.
 - Manual `primaryWork` pin survives Archive snapshot rebuilds.
+
+---
+
+## BL-6a — `AnimeReactDownloadHelper` Next.js Server-Side BFF Direct to AKS *(Implemented)*
+
+> **Status**: Implemented in `AnimeReactDownloadHelper` (`src/server/aks/*`, `src/app/api/aks/*`, `src/server/downloads/scanService.js`, `src/lib/HTTPClient.js`).
+
+- Added server-side AKS client (`≤ 200` ID batch chunking, `AKS_BASE_URL` / `AKS_AUTH_TOKEN` never exposed to browser).
+- Added Next.js BFF routes: `GET /api/aks/search`, `POST /api/aks/subjects/batch`, `GET /api/aks/subjects/[id]`, `GET /api/aks/subjects/[id]/episodes`, `PUT /api/aks/subjects/[id]/mappings`.
+- Joined AKS public metadata with AHS personal preferences (`anime_preferences` including `preferredSubtitle`) inside the BFF and `scanService.js`.
+- Removed `AKSHttpClient` runtime dependency from `AnimeHostService` and migrated `anime_info` + `statusType=66` subtitle rows into `anime_preferences`.
 
 ---
 

@@ -1,10 +1,11 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     build_external_url, Episode, ExternalRef, ExternalRefMeta, IngestRecord, MappingStatus,
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS external_refs (
     episode_offset INTEGER,
     meta_json TEXT,
     source TEXT NOT NULL,
+    updated_by TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (aks_id, provider, entity_type)
 );
@@ -32,12 +34,14 @@ CREATE TABLE IF NOT EXISTS entity_redirects (
     old_aks_id TEXT PRIMARY KEY,
     new_aks_id TEXT NOT NULL,
     reason TEXT,
+    updated_by TEXT,
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS works (
     aks_work_id TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL,
+    updated_by TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -85,9 +89,106 @@ CREATE TABLE IF NOT EXISTS character_work_pins (
     character_aks_id TEXT PRIMARY KEY,
     work_aks_id TEXT NOT NULL,
     status TEXT NOT NULL,
+    updated_by TEXT,
     updated_at TEXT NOT NULL
 );
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedExternalRef {
+    pub aks_id: String,
+    pub provider: String,
+    pub entity_type: String,
+    pub external_id: String,
+    pub mapping_status: String,
+    pub confidence: f64,
+    #[serde(default)]
+    pub season_number: Option<i64>,
+    #[serde(default)]
+    pub episode_offset: Option<i64>,
+    #[serde(default)]
+    pub meta: Option<ExternalRefMeta>,
+    pub source: String,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedRedirect {
+    pub old_aks_id: String,
+    pub new_aks_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedCharacterWorkPin {
+    pub character_aks_id: String,
+    pub work_aks_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryExport {
+    pub exported_at: String,
+    #[serde(default)]
+    pub external_refs: Vec<ExportedExternalRef>,
+    #[serde(default)]
+    pub entity_redirects: Vec<ExportedRedirect>,
+    #[serde(default)]
+    pub works: Vec<Work>,
+    #[serde(default)]
+    pub character_work_pins: Vec<ExportedCharacterWorkPin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub external_refs_imported: usize,
+    pub external_refs_skipped: usize,
+    pub redirects_imported: usize,
+    pub works_imported: usize,
+    pub character_pins_imported: usize,
+}
+
+/// Dispatch between local SQLite (`sqlite://` or unset) and shared Postgres (`postgres://` / `postgresql://`).
+pub async fn open_registry_store(
+    url: Option<&str>,
+    fallback_sqlite_path: &Path,
+) -> Result<Arc<dyn RegistryStore>> {
+    let trimmed = url.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(raw) if raw.starts_with("postgres://") || raw.starts_with("postgresql://") => {
+            let store = crate::db::postgres_registry::PostgresRegistryStore::connect(raw).await?;
+            Ok(Arc::new(store))
+        }
+        Some(raw) if raw.starts_with("sqlite://") => {
+            let path_part = raw.trim_start_matches("sqlite://");
+            if path_part == ":memory:" {
+                Ok(Arc::new(SqliteRegistryStore::open_in_memory()?))
+            } else {
+                Ok(Arc::new(SqliteRegistryStore::open(Path::new(path_part))?))
+            }
+        }
+        Some(other) => {
+            anyhow::bail!(
+                "Unsupported REGISTRY_DB_URL scheme in '{other}': expected postgres://, postgresql://, or sqlite://"
+            )
+        }
+        None => Ok(Arc::new(SqliteRegistryStore::open(fallback_sqlite_path)?)),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedEntry<T> {
@@ -107,6 +208,7 @@ impl<T> CachedEntry<T> {
 /// Abstract registry persistence layer so production can swap SQLite WAL for Postgres with zero domain changes.
 #[async_trait]
 pub trait RegistryStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
     async fn health_check(&self) -> Result<bool>;
     async fn count_external_refs(&self) -> Result<i64>;
     async fn resolve_redirect(&self, aks_id: &str) -> Result<Option<String>>;
@@ -152,6 +254,9 @@ pub trait RegistryStore: Send + Sync {
 
     async fn record_ingest(&self, record: &IngestRecord) -> Result<()>;
     async fn list_ingest_history(&self, limit: usize) -> Result<Vec<IngestRecord>>;
+
+    async fn export_curated(&self) -> Result<RegistryExport>;
+    async fn import_curated(&self, bundle: &RegistryExport, force: bool) -> Result<ImportSummary>;
 }
 
 pub struct SqliteRegistryStore {
@@ -172,6 +277,7 @@ impl SqliteRegistryStore {
              PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(REGISTRY_SCHEMA_SQL)?;
+        ensure_sqlite_updated_by_columns(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -180,14 +286,37 @@ impl SqliteRegistryStore {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(REGISTRY_SCHEMA_SQL)?;
+        ensure_sqlite_updated_by_columns(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 }
 
+fn ensure_sqlite_updated_by_columns(conn: &Connection) -> Result<()> {
+    for table in [
+        "external_refs",
+        "entity_redirects",
+        "works",
+        "character_work_pins",
+    ] {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !cols.iter().any(|c| c == "updated_by") {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN updated_by TEXT;"))?;
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl RegistryStore for SqliteRegistryStore {
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
+
     async fn health_check(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let val: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
@@ -602,5 +731,203 @@ impl RegistryStore for SqliteRegistryStore {
             params![character_id, work_id, status, now],
         )?;
         Ok(())
+    }
+
+    async fn export_curated(&self) -> Result<RegistryExport> {
+        let conn = self.conn.lock().unwrap();
+        let mut external_refs = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT aks_id, provider, entity_type, external_id, mapping_status, confidence,
+                        season_number, episode_offset, meta_json, source, updated_by, updated_at
+                 FROM external_refs
+                 ORDER BY aks_id ASC, provider ASC, entity_type ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let meta_json: Option<String> = r.get(8)?;
+                Ok(ExportedExternalRef {
+                    aks_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    entity_type: r.get(2)?,
+                    external_id: r.get(3)?,
+                    mapping_status: r.get(4)?,
+                    confidence: r.get(5)?,
+                    season_number: r.get(6)?,
+                    episode_offset: r.get(7)?,
+                    meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+                    source: r.get(9)?,
+                    updated_by: r.get(10)?,
+                    updated_at: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                external_refs.push(row?);
+            }
+        }
+
+        let mut entity_redirects = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT old_aks_id, new_aks_id, reason, updated_by, created_at
+                 FROM entity_redirects ORDER BY old_aks_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ExportedRedirect {
+                    old_aks_id: r.get(0)?,
+                    new_aks_id: r.get(1)?,
+                    reason: r.get(2)?,
+                    updated_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            for row in rows {
+                entity_redirects.push(row?);
+            }
+        }
+
+        let mut works = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT payload_json FROM works ORDER BY aks_work_id ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let json = row?;
+                if let Ok(w) = serde_json::from_str::<Work>(&json) {
+                    works.push(w);
+                }
+            }
+        }
+
+        let mut character_work_pins = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT character_aks_id, work_aks_id, status, updated_by, updated_at
+                 FROM character_work_pins ORDER BY character_aks_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ExportedCharacterWorkPin {
+                    character_aks_id: r.get(0)?,
+                    work_aks_id: r.get(1)?,
+                    status: r.get(2)?,
+                    updated_by: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?;
+            for row in rows {
+                character_work_pins.push(row?);
+            }
+        }
+
+        Ok(RegistryExport {
+            exported_at: Utc::now().to_rfc3339(),
+            external_refs,
+            entity_redirects,
+            works,
+            character_work_pins,
+        })
+    }
+
+    async fn import_curated(&self, bundle: &RegistryExport, force: bool) -> Result<ImportSummary> {
+        let mut summary = ImportSummary::default();
+        for item in &bundle.external_refs {
+            let ext = ExternalRef {
+                provider: item.provider.clone(),
+                entity_type: item.entity_type.clone(),
+                external_id: item.external_id.clone(),
+                url: build_external_url(&item.provider, &item.entity_type, &item.external_id),
+                mapping_status: MappingStatus::parse_lossy(&item.mapping_status),
+                confidence: item.confidence,
+                season_number: item.season_number,
+                episode_offset: item.episode_offset,
+                meta: item.meta.clone(),
+                source: Some(item.source.clone()),
+            };
+            if self.upsert_external_ref(&item.aks_id, &ext, force).await? {
+                summary.external_refs_imported += 1;
+            } else {
+                summary.external_refs_skipped += 1;
+            }
+        }
+        for r in &bundle.entity_redirects {
+            self.add_redirect(
+                &r.old_aks_id,
+                &r.new_aks_id,
+                r.reason.as_deref().unwrap_or(""),
+            )
+            .await?;
+            summary.redirects_imported += 1;
+        }
+        for w in &bundle.works {
+            self.save_work(w).await?;
+            summary.works_imported += 1;
+        }
+        for p in &bundle.character_work_pins {
+            self.upsert_character_work_pin(&p.character_aks_id, &p.work_aks_id, &p.status)
+                .await?;
+            summary.character_pins_imported += 1;
+        }
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_sqlite_export_import_roundtrip_and_url_dispatch() {
+        let src = SqliteRegistryStore::open_in_memory().unwrap();
+        let ext = ExternalRef {
+            provider: "tmdb".to_string(),
+            entity_type: "tv".to_string(),
+            external_id: "95479".to_string(),
+            url: build_external_url("tmdb", "tv", "95479"),
+            mapping_status: MappingStatus::ManualPinned,
+            confidence: 1.0,
+            season_number: Some(2),
+            episode_offset: Some(24),
+            meta: Some(ExternalRefMeta {
+                original_name: Some("JUJUTSU KAISEN".to_string()),
+                start_year: Some(2020),
+            }),
+            source: Some("MANUAL_PINNED".to_string()),
+        };
+        assert!(src
+            .upsert_external_ref("aks_subj_1", &ext, false)
+            .await
+            .unwrap());
+        src.add_redirect("aks_subj_old", "aks_subj_1", "merged")
+            .await
+            .unwrap();
+        src.upsert_character_work_pin("aks_char_1", "aks_work_1", "MANUAL_PINNED")
+            .await
+            .unwrap();
+
+        let bundle = src.export_curated().await.unwrap();
+        assert_eq!(bundle.external_refs.len(), 1);
+        assert_eq!(bundle.entity_redirects.len(), 1);
+        assert_eq!(bundle.character_work_pins.len(), 1);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dispatched = open_registry_store(Some("sqlite://:memory:"), &tmp.path().join("r.db"))
+            .await
+            .unwrap();
+        assert_eq!(dispatched.backend_name(), "sqlite");
+        let summary = dispatched.import_curated(&bundle, false).await.unwrap();
+        assert_eq!(summary.external_refs_imported, 1);
+        assert_eq!(summary.redirects_imported, 1);
+        assert_eq!(summary.character_pins_imported, 1);
+
+        let refs = dispatched.get_external_refs("aks_subj_1").await.unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].season_number, Some(2));
+        assert_eq!(refs[0].episode_offset, Some(24));
+        assert_eq!(
+            dispatched.resolve_redirect("aks_subj_old").await.unwrap(),
+            Some("aks_subj_1".to_string())
+        );
+
+        let bad = open_registry_store(Some("mysql://invalid"), &tmp.path().join("r.db")).await;
+        assert!(bad.is_err());
     }
 }

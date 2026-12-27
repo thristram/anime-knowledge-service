@@ -2,22 +2,7 @@
 
 Planned improvements beyond the initial M1–M3 release. Items are ordered roughly by production priority.
 
-> Completed items (`BL-2`, `BL-9`) have been moved to [`completed-backlog.md`](completed-backlog.md).
-
-## BL-1 — `PostgresRegistryStore` (Shared Multi-Node Registry on Neon Postgres)
-
-**Problem**  
-Every AKS node already generates **100% identical `aks_*` IDs** via deterministic UUIDv5 (`src/identity.rs`), so read-only catalog queries are consistent across Mac, NAS, and cloud replicas. However, mutable writes in `registry.db` (`MANUAL_PINNED` TMDB/Mikanani overrides, confirmed `works`/`work_members`, `entity_redirects`, and live proxy caches) are currently local to each node's SQLite file.
-
-**Plan**
-- Implement the existing async `RegistryStore` trait (`src/db/registry.rs`) backed by PostgreSQL (Neon Postgres free 1 GB tier fits easily because only small mutable deltas live here).
-- Keep `archive.db` distributed via Cloudflare R2 and loaded onto local ephemeral read-only SQLite (1–5 ms queries, $0 egress).
-- Select backend via environment variable `REGISTRY_DB_URL` (`sqlite://...` default, `postgres://...` for shared prod).
-- Add a one-shot migration CLI (`aks registry export` / `aks registry import`) to promote local `registry.db` entries (`MANUAL_PINNED`, `works`, `entity_redirects`) into Postgres cleanly.
-
-**Done when**
-- Multiple stateless AKS replicas share the same `MANUAL_PINNED` overrides, `works`, and `entity_redirects` with zero domain or API changes.
-- Automated integration test exercises `PostgresRegistryStore` against the full `RegistryStore` contract.
+> Completed items (`BL-1`, `BL-2`, `BL-6a`, `BL-9`) have been moved to [`completed-backlog.md`](completed-backlog.md).
 
 ---
 
@@ -31,6 +16,7 @@ Every AKS node already generates **100% identical `aks_*` IDs** via deterministi
 - Add Web UI configuration in KitaCon Console Settings for selecting local (Ollama) or cloud LLM providers.
 - Switch `kita-platform` Web and Resolution Agent to consume the standalone Rust AKS via REST and read-only MCP.
 - Retire `kita-platform/packages/anime-knowledge-service` after shadow verification.
+- See `kita-platform/docs/resolution-agent-m4-handoff.md` and ADR 0005.
 
 ---
 
@@ -45,72 +31,50 @@ Weekly GitHub Actions runs push immutable `snapshots/<version>/archive.db.zst` o
 
 ---
 
-## BL-5 — Decouple `AnimeHostService` into a Cloud-Native Personal CRUD API + `thristram-auth` OAuth
+## BL-5 — Cloud-Native `AnimeHostService` OIDC Auth & Deployment
 
-**Problem**  
-Future iOS and macOS native clients require a cloud-hosted backend for personal watch/download state CRUD against cloud MongoDB. Currently `AnimeHostService` (AHS) still carries a hard runtime dependency on AKS, local filesystem / `rclone` operations (`FileManager`, `RcloneHttpClient`, `/api/downloads/scan`), and a hardcoded client-supplied `customer-id` header.
+**Completed prerequisites (Scheme B + BL-6a)**:
+- Runtime AKS dependency removed from AHS (`routes/anime.js` and `routes/collection.js` are now pure MongoDB CRUD).
+- `anime_info` + `anime_collection_status` (`statusType=66` subtitle) migrated into `anime_preferences` (`aksSubjectId`, `preferredFileName`, `preferredFolderPath`, `nsfwFolder`, `preferredSubtitle`).
+- `anime_file_keywords` (BT filename → BGM/AKS episode offset) stays strictly in AHS.
+- Local filesystem scan routes moved to `AnimeReactDownloadHelper`.
 
-**Plan**
-- **Remove runtime AKS dependency**: Keep `AKSHttpClient` only inside the one-shot migration script (`scripts/migrate-to-aks.js`). Clients (Next.js BFF, future iOS/macOS) query AKS directly and join personal records with public metadata by `aksSubjectId`.
-- **Remove local disk / `rclone` operations**: Delete `FileManager`, `RcloneHttpClient`, `/api/downloads/scan`, `fs-extra`, `multer`, and local SSL management routes so AHS is 100% stateless and cloud-deployable (`Dockerfile` + Render Blueprint).
-- **Agreed MongoDB schema**:
-  - `anime_collection_status`: keep field name **`customerId`**, change type from `Number` to **`String`** to store the `thristram-auth` `sub` (openId).
-  - `anime_info`: keep strictly for personal file-organization preferences (`aksSubjectId`, `preferredFileName`, `preferredFolderPath`, `nsfwFolder`) with zero public metadata cache.
-  - `anime_file_keywords`: keep as-is without `customerId`/`sub` (`keyword`, `animeId`, `offset`, `isPreferred`).
-- **Authentication**: Verify `thristram-auth` OIDC/OAuth Bearer tokens (JWKS / Introspection, reusing the `thristram-auth` 1.6.x lessons documented in `kita-platform/docs/runbooks/console-auth.md`), assign `req.customerId = token.sub`, and stop trusting raw `customer-id` headers in production (keep an explicit `DEV_BYPASS_CUSTOMER_ID` flag for local testing only).
-- **Single-pass migration sequence**: Finish Batch 1 (AHS) and Batch 2 (Next.js) code first, extend `AnimeHostService/scripts/migrate-to-aks.js` with `--customer-id <sub_value>`, then execute **one** backup → `--dry-run` → `--apply` cutover rewriting legacy numeric IDs to `aks_*` and updating `anime_collection_status.customerId`.
-
-**Open Decisions Before Starting BL-5**
-- Keep Mikanani RSS fetching (`/api/downloads/torrent/mikanani`) in cloud AHS (so iOS can browse new episode releases) or move it to clients?
-- Keep `anime_tasks` and `anime_scan` as pure cloud CRUD tables or drop them (leaving only `anime_collection_status`, `anime_info`, and `anime_file_keywords`)?
+**Remaining work**
+- **Generic OIDC identity mapping**: Validate standard OIDC Bearer tokens (starting with `thristram-auth`, future swap to KitaCon OIDC via `OIDC_ISSUER`/`OIDC_JWKS_URI` env config). Map `(issuer, sub)` → internal stable `customerId` via a small `identity_links` collection so migrating OIDC providers later never requires rewriting `anime_collection_status`.
+- Stop trusting raw `customer-id` headers in production (keep an explicit `DEV_BYPASS_CUSTOMER_ID` flag for local dev only).
+- Add stateless `Dockerfile` + cloud deployment blueprint (Render / Fly).
 
 **Done when**
-- AHS runs statelessly in Docker / cloud with zero AKS calls and zero local filesystem access.
-- All endpoints require a valid `thristram-auth` Bearer token (outside dev bypass).
-- `migrate-to-aks.js` supports `--customer-id` and passes unit tests plus dry-run verification against a backed-up snapshot.
+- AHS runs statelessly in Docker / cloud with OIDC JWKS verification and `(issuer, sub)` identity mapping.
 
 ---
 
-## BL-6 — Upgrade `AnimeReactDownloadHelper` (Next.js BFF + `thristram-auth` OIDC + Local File Adapter)
+## BL-6b — `AnimeReactDownloadHelper` OIDC Login & Local File Adapter
 
-**Problem**  
-`AnimeReactDownloadHelper` currently sends a hardcoded `Customer-Id: 60000215` header, talks only to AHS (which still fails with `ECONNREFUSED 127.0.0.1:4320` if AHS is not pointed at the TrueNAS AKS), and cannot keep `AKS_AUTH_TOKEN` out of browser JS if calling AKS directly. In addition, user collections already exceed 200 items (e.g., 290 IDs), exceeding AKS's per-request `POST /v1/subjects/batch` limit of 200.
+**Prerequisite completed**: `BL-6a` (Next.js BFF direct to AKS with ≤ 200 chunking).
 
-**Plan (Split into 2 Phases)**
-
-### BL-6a — Next.js Server-Side BFF Direct to AKS (Unblocks DownloadHelper First)
-- Add Next.js server-side BFF routes (`src/app/api/aks/*`) calling AKS directly with server-side `AKS_BASE_URL` / `AKS_AUTH_TOKEN`:
-  - `POST /v1/search`
-  - `POST /v1/subjects/batch` (with automatic **≤ 200 ID chunking** and merged response)
-  - `GET /v1/subjects/{id}/episodes`
-  - `PUT /v1/subjects/{id}/mappings`
-- Refactor `AnimeReactDownloadHelper` to fetch anime metadata/search/episodes directly through its Next.js BFF and join with AHS personal preferences/collection records by `aksSubjectId`.
-- Support resolving legacy numeric Host IDs via `POST /v1/resolve/external` only if needed during transition before MongoDB migration runs.
-
-### BL-6b — `thristram-auth` OIDC Login & Local File Adapter
-- Integrate `thristram-auth` OIDC login (`openid-client`, keeping the `client_secret_post` compatibility note for `thristram-auth` 1.6.x) with HttpOnly session cookies, removing hardcoded `Customer-Id: 60000215`.
-- Forward the user's OAuth token to cloud AHS (paired with `BL-5`).
-- Move local directory scanning and `rclone` move/rename execution behind an isolated local file adapter (used when Next.js runs on NAS/Mac, and later paired with or superseded by a native macOS Swift client).
-
-**Done when**
-- **BL-6a**: DownloadHelper renders anime lists (including > 200 IDs), search, and episodes directly from AKS via Next.js BFF with zero `AKS_AUTH_TOKEN` in browser bundles.
-- **BL-6b**: No hardcoded `Customer-Id` exists; login uses `thristram-auth`; local file scanning and `rclone` workflows run through the isolated Next.js server adapter.
+**Plan**
+- Integrate generic OIDC login (`openid-client`, keeping the `client_secret_post` compatibility note for `thristram-auth` 1.6.x) with HttpOnly session cookies, removing hardcoded `Customer-Id: 60000215`.
+- Forward the user's OAuth JWT to cloud AHS (paired with `BL-5`) and cloud AKS (paired with `BL-7`).
+- Keep local directory scanning and `rclone` move/rename execution isolated behind the server-side local adapter (and future macOS Swift client).
 
 ---
 
-## BL-7 — AKS Auth Layering & `thristram-auth` OIDC Support (for Native iOS / macOS Clients)
+## BL-7 — AKS 3-Tier Auth Layering & Generic OIDC Support
 
 **Problem**  
-AKS currently uses a single static `AKS_AUTH_TOKEN` with equal read and write/admin privileges, and `POST /mcp` is mounted outside `bearer_auth` in `src/api.rs`. Native iOS and macOS clients cannot safely embed an admin token.
+AKS currently uses a single static `AKS_AUTH_TOKEN` with equal read and write/admin privileges, and `POST /mcp` is mounted outside `bearer_auth` in `src/api.rs`. Before exposing AKS publicly, read-only consumers (`resolution-agent`, standard users) must be prevented from mutating shared `registry` mappings.
 
 **Plan**
-- Split read-only vs write/admin permissions (`PUT /v1/subjects/{id}/mappings`, `PUT /v1/works/{id}`, `PUT /v1/characters/{id}/primary-work`, `POST /v1/admin/*`).
-- Add optional `thristram-auth` OIDC/JWKS Bearer token validation (and/or scoped read-only API keys) on read routes so future iOS/macOS clients can authenticate via OAuth2 PKCE with the same identity provider as AHS.
-- Place `POST /mcp` behind auth middleware whenever non-loopback authentication is enabled.
+- **Tier 1 — Read-Only** (`GET /v1/*`, `POST /v1/search`, `POST /v1/subjects/batch`, `POST /v1/resolve/external`, `POST /v1/works/propose`, `POST /mcp`): allow `AKS_READ_TOKEN` or any valid OIDC JWT (`OIDC_ISSUER` / `OIDC_JWKS_URI`). Restrict `fallback=live` / `refresh=live` upstream fetches to curators/trusted tokens or rate-limit them.
+- **Tier 2 — Curator / Write** (`PUT /v1/subjects/{id}/mappings`, `PUT /v1/works/{id}`, `PUT /v1/characters/{id}/primary-work`, `POST /v1/subjects/{id}/sync`): allow only `AKS_WRITE_TOKEN` or OIDC JWT whose `(issuer, sub)` is in `AKS_CURATOR_SUBS` (or has `aks:write` scope). Populate `updated_by` audit column on all mutations.
+- **Tier 3 — Admin** (`POST /v1/admin/*`): require `AKS_ADMIN_TOKEN` (or `admin` role).
+- Place `POST /mcp` behind Tier 1 auth middleware whenever non-loopback auth is enabled.
+- Test with an in-memory local mock JWKS / ephemeral keypair (never put test backdoors in production `thristram-auth`).
 
 **Done when**
-- Read-only tokens / OIDC user tokens can query catalog routes without accessing admin/ingest or manual override mutations.
-- `POST /mcp` enforces auth when `AKS_AUTH_TOKEN` (or OIDC) is configured.
+- Read-only / agent / ordinary user tokens can query catalog and MCP routes without accessing `registry` mutations or admin/ingest endpoints.
+- Mutations record `updated_by` in SQLite/Postgres `registry`.
 
 ---
 

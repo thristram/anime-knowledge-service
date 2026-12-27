@@ -678,6 +678,7 @@ pub struct StatusResponse {
     pub service: String,
     pub active_version: Option<String>,
     pub snapshot_source: String,
+    pub registry_backend: String,
     pub counts: EntityCounts,
     pub last_archive_sync_at: Option<String>,
     pub capabilities: Capabilities,

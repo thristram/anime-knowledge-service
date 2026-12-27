@@ -1,15 +1,19 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use anime_knowledge_service::api::build_router;
 use anime_knowledge_service::config::{AppConfig, SnapshotSourceMode};
-use anime_knowledge_service::db::registry::SqliteRegistryStore;
+use anime_knowledge_service::db::registry::{
+    open_registry_store, ExportedExternalRef, RegistryExport,
+};
 use anime_knowledge_service::mcp::run_stdio_mcp;
+use anime_knowledge_service::models::BatchSubjectsResponse;
 use anime_knowledge_service::service::AksService;
 use anime_knowledge_service::snapshot::manager::SnapshotManager;
 
@@ -33,6 +37,11 @@ enum Commands {
     Ingest {
         #[command(subcommand)]
         action: IngestCommands,
+    },
+    /// Registry export / import commands (SQLite <-> Postgres).
+    Registry {
+        #[command(subcommand)]
+        action: RegistryCommands,
     },
     /// Verify configuration, storage, and active snapshot health.
     Doctor,
@@ -60,12 +69,160 @@ enum IngestCommands {
     SyncR2,
 }
 
+#[derive(Subcommand)]
+enum RegistryCommands {
+    /// Export curated registry entries (external_refs, redirects, works, character pins) to JSON.
+    Export {
+        #[arg(long)]
+        output: PathBuf,
+        /// Optional source REGISTRY_DB_URL (defaults to env REGISTRY_DB_URL or local SQLite).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Import curated registry entries JSON into SQLite or Postgres.
+    Import {
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional target REGISTRY_DB_URL (defaults to env REGISTRY_DB_URL or local SQLite).
+        #[arg(long)]
+        to: Option<String>,
+        /// Force overwrite even when target has higher-precedence mapping status.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export MANUAL_PINNED external_refs from a running AKS instance over HTTP.
+    ExportHttp {
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// Text file with one aks_subj_* ID per line (or JSON string array).
+        #[arg(long)]
+        ids_file: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
 async fn bootstrap(config: AppConfig) -> Result<Arc<AksService>> {
     std::fs::create_dir_all(&config.data_root)?;
-    let registry = Arc::new(SqliteRegistryStore::open(&config.registry_db_path())?);
+    let registry = open_registry_store(
+        config.registry_db_url.as_deref(),
+        &config.registry_db_path(),
+    )
+    .await?;
     let snapshots = Arc::new(SnapshotManager::new(config.clone(), registry.clone())?);
     snapshots.initialize().await?;
     Ok(Arc::new(AksService::new(config, snapshots, registry)))
+}
+
+fn load_ids_file(path: &PathBuf) -> Result<Vec<String>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read ids file {}", path.display()))?;
+    let trimmed = raw.trim();
+    let parsed: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).context("Invalid JSON array in ids file")?
+    } else {
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let mut seen = HashSet::new();
+    Ok(parsed
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect())
+}
+
+async fn export_http_registry(
+    base_url: &str,
+    token: Option<&str>,
+    ids_file: &PathBuf,
+    output: &PathBuf,
+) -> Result<()> {
+    let ids = load_ids_file(ids_file)?;
+    let root = base_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut external_refs = Vec::new();
+    let mut missing_total = 0usize;
+
+    for chunk in ids.chunks(200) {
+        let mut req = client
+            .post(format!("{root}/v1/subjects/batch"))
+            .json(&serde_json::json!({
+                "ids": chunk,
+                "include": [],
+                "refresh": "snapshot"
+            }));
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            req = req.bearer_auth(tok.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .context("Failed calling AKS /v1/subjects/batch")?
+            .error_for_status()
+            .context("AKS /v1/subjects/batch returned error status")?;
+        let env: serde_json::Value = resp.json().await?;
+        let batch: BatchSubjectsResponse = serde_json::from_value(
+            env.get("data")
+                .cloned()
+                .context("Missing data envelope from /v1/subjects/batch")?,
+        )?;
+        missing_total += batch.missing.len();
+
+        for (aks_id, subj) in batch.items {
+            for r in subj.external_refs {
+                if r.mapping_status == anime_knowledge_service::models::MappingStatus::ManualPinned
+                {
+                    external_refs.push(ExportedExternalRef {
+                        aks_id: aks_id.clone(),
+                        provider: r.provider,
+                        entity_type: r.entity_type,
+                        external_id: r.external_id,
+                        mapping_status: r.mapping_status.as_str().to_string(),
+                        confidence: r.confidence,
+                        season_number: r.season_number,
+                        episode_offset: r.episode_offset,
+                        meta: r.meta,
+                        source: r.source.unwrap_or_else(|| "MANUAL_PINNED".to_string()),
+                        updated_by: None,
+                        updated_at: now.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    external_refs.sort_by(|a, b| {
+        (&a.aks_id, &a.provider, &a.entity_type).cmp(&(&b.aks_id, &b.provider, &b.entity_type))
+    });
+
+    let bundle = RegistryExport {
+        exported_at: now,
+        external_refs,
+        entity_redirects: vec![],
+        works: vec![],
+        character_work_pins: vec![],
+    };
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(output, serde_json::to_vec_pretty(&bundle)?)?;
+    println!(
+        "Exported {} MANUAL_PINNED external refs from {} subjects (missing={}) to {}",
+        bundle.external_refs.len(),
+        ids.len(),
+        missing_total,
+        output.display()
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -118,6 +275,7 @@ async fn main() -> Result<()> {
                 url = %format!("http://{addr}"),
                 active_version = ?service.snapshots.active_version().await,
                 source = ?config.snapshot_source,
+                registry_backend = service.registry.backend_name(),
                 "Anime Knowledge Service listening"
             );
             axum::serve(listener, build_router(service)).await?;
@@ -179,6 +337,52 @@ async fn main() -> Result<()> {
                 },
             }
         }
+        Commands::Registry { action } => match action {
+            RegistryCommands::Export { output, from } => {
+                let url = from.as_deref().or(config.registry_db_url.as_deref());
+                let store = open_registry_store(url, &config.registry_db_path()).await?;
+                let bundle = store.export_curated().await?;
+                if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&output, serde_json::to_vec_pretty(&bundle)?)?;
+                println!(
+                    "Exported from {} registry: {} external_refs, {} redirects, {} works, {} character_pins -> {}",
+                    store.backend_name(),
+                    bundle.external_refs.len(),
+                    bundle.entity_redirects.len(),
+                    bundle.works.len(),
+                    bundle.character_work_pins.len(),
+                    output.display()
+                );
+            }
+            RegistryCommands::Import { input, to, force } => {
+                let raw = std::fs::read_to_string(&input)
+                    .with_context(|| format!("Failed to read {}", input.display()))?;
+                let bundle: RegistryExport =
+                    serde_json::from_str(&raw).context("Invalid RegistryExport JSON")?;
+                let url = to.as_deref().or(config.registry_db_url.as_deref());
+                let store = open_registry_store(url, &config.registry_db_path()).await?;
+                let summary = store.import_curated(&bundle, force).await?;
+                println!(
+                    "Imported into {} registry: external_refs={} (skipped={}), redirects={}, works={}, character_pins={}",
+                    store.backend_name(),
+                    summary.external_refs_imported,
+                    summary.external_refs_skipped,
+                    summary.redirects_imported,
+                    summary.works_imported,
+                    summary.character_pins_imported
+                );
+            }
+            RegistryCommands::ExportHttp {
+                base_url,
+                token,
+                ids_file,
+                output,
+            } => {
+                export_http_registry(&base_url, token.as_deref(), &ids_file, &output).await?;
+            }
+        },
         Commands::Doctor => {
             let service = bootstrap(config).await?;
             let status = service.status().await?;

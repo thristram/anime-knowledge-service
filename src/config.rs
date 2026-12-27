@@ -121,6 +121,7 @@ pub struct AppConfig {
     pub port: u16,
     pub auth_token: Option<String>,
     pub data_root: PathBuf,
+    pub registry_db_url: Option<String>,
     pub max_body_bytes: usize,
     pub snapshot_source: SnapshotSourceMode,
     pub snapshot_poll_seconds: u64,
@@ -136,6 +137,7 @@ impl AppConfig {
         let port = env_parse("AKS_PORT", 4320u16);
         let auth_token = env_non_empty("AKS_AUTH_TOKEN");
         let data_root = PathBuf::from(env_or("AKS_DATA_ROOT", "./data"));
+        let registry_db_url = env_non_empty("REGISTRY_DB_URL");
         let max_body_bytes = env_parse("AKS_MAX_BODY_BYTES", 2 * 1024 * 1024usize);
         let snapshot_source = SnapshotSourceMode::from_str(&env_or("SNAPSHOT_SOURCE", "local"))?;
         let snapshot_poll_seconds = env_parse("SNAPSHOT_POLL_SECONDS", 0u64);
@@ -155,6 +157,7 @@ impl AppConfig {
             port,
             auth_token,
             data_root,
+            registry_db_url,
             max_body_bytes,
             snapshot_source,
             snapshot_poll_seconds,

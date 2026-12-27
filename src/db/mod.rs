@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod postgres_registry;
 pub mod registry;
 
 use unicode_normalization::UnicodeNormalization;
