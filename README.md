@@ -74,6 +74,8 @@ docker compose up -d
 curl -fsS http://127.0.0.1:4320/ready
 ```
 
+For a self-contained inline-env YAML (ready to paste into Portainer / Synology Container Manager / Dockge without a `.env` file), use [`docker-compose.example.yml`](docker-compose.example.yml). For Render cloud deployments, see [`deploy/render.example.yaml`](deploy/render.example.yaml).
+
 ## CLI Subcommands
 
 | Command | Description |

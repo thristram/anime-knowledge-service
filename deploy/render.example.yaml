@@ -1,0 +1,43 @@
+# Render Blueprint example for deploying AKS as a stateless Docker web service.
+# Copy to `render.yaml` at the repo root (or configure via Render Dashboard)
+# and fill in all `sync: false` secrets in Render.
+services:
+  - type: web
+    name: anime-knowledge-service
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: AKS_HOST
+        value: 0.0.0.0
+      - key: AKS_PORT
+        value: 4320
+      - key: AKS_DATA_ROOT
+        value: /data
+      - key: AKS_LOG
+        value: info
+      - key: SNAPSHOT_SOURCE
+        value: r2
+      - key: SNAPSHOT_POLL_SECONDS
+        value: 3600
+      - key: R2_PREFIX
+        value: aks
+      - key: R2_REGION
+        value: auto
+      # Secrets (minimum 32 chars for AKS_AUTH_TOKEN)
+      - key: AKS_AUTH_TOKEN
+        sync: false
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      # Optional live provider tokens
+      - key: TMDB_ACCESS_TOKEN
+        sync: false
+      - key: BGM_ACCESS_TOKEN
+        sync: false

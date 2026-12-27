@@ -1,0 +1,48 @@
+# Self-contained Docker Compose example for NAS (Synology Container Manager,
+# Unraid, QNAP), Portainer, Dockge, or single-host Docker.
+# No local `build:` or separate `.env` file is required.
+# Replace placeholder values below before deploying.
+services:
+  aks:
+    image: ghcr.io/thristram/anime-knowledge-service:latest
+    container_name: anime-knowledge-service
+    restart: unless-stopped
+    environment:
+      # Server
+      AKS_HOST: 0.0.0.0
+      AKS_PORT: 4320
+      # Required when binding to 0.0.0.0 (minimum 32 chars).
+      # Generate with: openssl rand -hex 32
+      AKS_AUTH_TOKEN: "replace-with-at-least-32-random-chars"
+      AKS_DATA_ROOT: /data
+      AKS_LOG: info
+
+      # Snapshot source (pull pre-built zstd archive.db from Cloudflare R2)
+      SNAPSHOT_SOURCE: r2
+      SNAPSHOT_POLL_SECONDS: 3600
+
+      # Cloudflare R2 (account-level S3 API endpoint, no trailing bucket name)
+      R2_ENDPOINT: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+      R2_BUCKET: "aks-snapshots"
+      R2_ACCESS_KEY_ID: "<R2_ACCESS_KEY_ID>"
+      R2_SECRET_ACCESS_KEY: "<R2_SECRET_ACCESS_KEY>"
+      R2_PREFIX: aks
+      R2_REGION: auto
+
+      # Optional live provider proxies (uncomment if needed)
+      # TMDB_ACCESS_TOKEN: "<your-tmdb-v3-read-token>"
+      # BGM_ACCESS_TOKEN: "<optional-bangumi-token>"
+      # BGM_USER_AGENT: "anime-knowledge-service/0.1 (https://github.com/thristram/anime-knowledge-service)"
+    ports:
+      - "4320:4320"
+    volumes:
+      # Stores active.json, archive.db, and persistent registry.db.
+      # Example NAS path: /volume1/docker/aks/data:/data
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4320/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Allow time for initial ~712 MB R2 snapshot download & decompression
+      start_period: 120s

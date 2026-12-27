@@ -45,6 +45,8 @@ If the GitHub repository is private, either make the GHCR package public under *
 
 ## 3. Deploying on a NAS (Docker Compose)
 
+> **Quick copy-paste option**: If you use Synology Container Manager, Portainer, or Dockge without a separate `.env` file, copy [`docker-compose.example.yml`](../docker-compose.example.yml) directly and replace the inline placeholder values.
+
 1. Create a folder on your NAS (e.g., `/volume1/docker/aks`) and copy `docker-compose.yml` and `.env.example` → `.env`.
 2. Fill in `.env`:
 
@@ -90,6 +92,8 @@ docker compose pull && docker compose up -d
 ```
 
 ## 4. Deploying as a Stateless Cloud Container (Fly.io / Cloud Run / Render)
+
+For Render Blueprint deployments, see [`deploy/render.example.yaml`](../deploy/render.example.yaml).
 
 Because `SNAPSHOT_SOURCE=r2` pulls the pre-built `.db.zst` into local ephemeral disk in a few seconds, **no paid Network Volume is required** for the archive snapshot:
 
