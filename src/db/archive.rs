@@ -9,7 +9,10 @@ use crate::bangumi::codetables::{
     decode_character_role, decode_episode_type, decode_media_type, decode_person_type,
     decode_platform, decode_staff_position, decode_subject_relation,
 };
-use crate::db::{normalize_search_text, parse_duration_to_seconds};
+use crate::db::{
+    normalize_search_text, parse_duration_to_seconds, prefix_upper_bound,
+    romaji_name_query_variants,
+};
 use crate::models::{
     build_external_url, CharacterAppearanceEdge, CharacterSummary, CharacterWorkAppearance,
     CreditEdge, Episode, ExternalRef, LocalizedNames, MappingStatus, PersonSummary,
@@ -357,54 +360,129 @@ impl ArchiveDb {
         let mut results: Vec<RawSearchMatch> = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
 
-        // 1. Exact & prefix lookup via B-tree index (handles 1–2 char CJK/short queries AND boosts exact matches).
-        let like_pattern = format!("{norm}%");
+        let fetch_limit = (limit * 6).max(30) as i64;
+        let media_matches = |mt: &str| {
+            media_types.is_empty() || media_types.iter().any(|m| m.eq_ignore_ascii_case(mt))
+        };
+
+        // 1A. Exact lookup via B-tree index (O(log N), handles 1–2 char CJK/short queries & exact boosts).
         {
             let mut stmt = conn.prepare(
-                "SELECT entity_type, aks_id, media_type, weight,
-                        CASE WHEN norm_text = ?1 THEN 1.0 ELSE 0.85 END AS match_score
+                "SELECT entity_type, aks_id, media_type, weight
                  FROM name_lookup
-                 WHERE norm_text = ?1 OR norm_text LIKE ?2
-                 ORDER BY match_score DESC, weight DESC
-                 LIMIT ?3",
+                 WHERE norm_text = ?1
+                 ORDER BY weight DESC
+                 LIMIT ?2",
             )?;
-            let fetch_limit = (limit * 6).max(30) as i64;
-            let rows = stmt.query_map(params![norm, like_pattern, fetch_limit], |r| {
+            let rows = stmt.query_map(params![norm, fetch_limit], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, f64>(3)?,
-                    r.get::<_, f64>(4)?,
                 ))
             })?;
             for row in rows {
-                let (et, aks_id, mt, weight, base) = row?;
-                if !want_type(&et) {
-                    continue;
-                }
-                if et == "SUBJECT"
-                    && !media_types.is_empty()
-                    && !media_types.iter().any(|m| m.eq_ignore_ascii_case(&mt))
-                {
+                let (et, aks_id, mt, weight) = row?;
+                if !want_type(&et) || (et == "SUBJECT" && !media_matches(&mt)) {
                     continue;
                 }
                 if seen.insert((et.clone(), aks_id.clone())) {
                     results.push(RawSearchMatch {
                         entity_type: et,
                         aks_id,
-                        score: (base * 0.9 + weight * 0.1).min(1.0),
+                        score: (1.0 * 0.9 + weight * 0.1).min(1.0),
                     });
                 }
             }
         }
 
-        // 2. For queries >= 3 chars, supplement with FTS5 trigram substring search.
+        // 1B. Romaji 2-word reversal & long-vowel variants for PERSON/CHARACTER exact B-tree lookups.
+        let romaji_variants = if want_type("PERSON") || want_type("CHARACTER") {
+            romaji_name_query_variants(query)
+        } else {
+            Vec::new()
+        };
+        if !romaji_variants.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT entity_type, aks_id, weight
+                 FROM name_lookup
+                 WHERE norm_text = ?1 AND entity_type IN ('PERSON', 'CHARACTER')
+                 ORDER BY weight DESC
+                 LIMIT ?2",
+            )?;
+            for (variant, mult) in &romaji_variants {
+                let rows = stmt.query_map(params![variant, fetch_limit], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (et, aks_id, weight) = row?;
+                    if !want_type(&et) {
+                        continue;
+                    }
+                    if seen.insert((et.clone(), aks_id.clone())) {
+                        results.push(RawSearchMatch {
+                            entity_type: et,
+                            aks_id,
+                            score: (*mult * 0.9 + weight * 0.1).min(0.98),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 1C. Prefix lookup via B-tree range scan (O(log N); replaces full-table LIKE scan).
+        if results.len() < limit {
+            if let Some(upper) = prefix_upper_bound(&norm) {
+                let mut stmt = conn.prepare(
+                    "SELECT entity_type, aks_id, media_type, weight
+                     FROM name_lookup
+                     WHERE norm_text > ?1 AND norm_text < ?2
+                     ORDER BY weight DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![norm, upper, fetch_limit], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (et, aks_id, mt, weight) = row?;
+                    if !want_type(&et) || (et == "SUBJECT" && !media_matches(&mt)) {
+                        continue;
+                    }
+                    if seen.insert((et.clone(), aks_id.clone())) {
+                        results.push(RawSearchMatch {
+                            entity_type: et,
+                            aks_id,
+                            score: (0.85 * 0.9 + weight * 0.1).min(0.95),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. For queries >= 3 chars, supplement with FTS5 trigram substring search (short-circuited when satisfied).
+        let need_subject = want_type("SUBJECT")
+            && (results.len() < limit || !results.iter().any(|r| r.entity_type == "SUBJECT"));
+        let need_person = want_type("PERSON")
+            && (results.len() < limit || !results.iter().any(|r| r.entity_type == "PERSON"));
+        let need_char = want_type("CHARACTER")
+            && (results.len() < limit || !results.iter().any(|r| r.entity_type == "CHARACTER"));
+        let need_work = want_type("WORK")
+            && (results.len() < limit || !results.iter().any(|r| r.entity_type == "WORK"));
         if char_len >= 3 {
             let fts_query = format!("\"{}\"", norm.replace('"', "\"\""));
-            let fetch_limit = (limit * 4).max(20) as i64;
+            let fts_limit = (limit * 4).max(20) as i64;
 
-            if want_type("SUBJECT") {
+            if need_subject {
                 let mut stmt = conn.prepare(
                     "SELECT aks_id, media_type, bm25(subjects_fts) AS rank
                      FROM subjects_fts
@@ -412,7 +490,7 @@ impl ArchiveDb {
                      ORDER BY rank
                      LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![fts_query, fetch_limit], |r| {
+                let rows = stmt.query_map(params![fts_query, fts_limit], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -421,9 +499,7 @@ impl ArchiveDb {
                 })?;
                 for row in rows {
                     let (aks_id, mt, _rank) = row?;
-                    if !media_types.is_empty()
-                        && !media_types.iter().any(|m| m.eq_ignore_ascii_case(&mt))
-                    {
+                    if !media_matches(&mt) {
                         continue;
                     }
                     if seen.insert(("SUBJECT".to_string(), aks_id.clone())) {
@@ -436,12 +512,12 @@ impl ArchiveDb {
                 }
             }
 
-            if want_type("PERSON") {
+            if need_person {
                 let mut stmt = conn.prepare(
                     "SELECT aks_id FROM persons_fts WHERE persons_fts MATCH ?1 LIMIT ?2",
                 )?;
                 let rows =
-                    stmt.query_map(params![fts_query, fetch_limit], |r| r.get::<_, String>(0))?;
+                    stmt.query_map(params![fts_query, fts_limit], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     let aks_id = row?;
                     if seen.insert(("PERSON".to_string(), aks_id.clone())) {
@@ -452,14 +528,31 @@ impl ArchiveDb {
                         });
                     }
                 }
+                if !results.iter().any(|r| r.entity_type == "PERSON") {
+                    if let Some((rev, _)) = romaji_variants.first() {
+                        let rev_fts = format!("\"{}\"", rev.replace('"', "\"\""));
+                        let rows =
+                            stmt.query_map(params![rev_fts, fts_limit], |r| r.get::<_, String>(0))?;
+                        for row in rows {
+                            let aks_id = row?;
+                            if seen.insert(("PERSON".to_string(), aks_id.clone())) {
+                                results.push(RawSearchMatch {
+                                    entity_type: "PERSON".to_string(),
+                                    aks_id,
+                                    score: 0.69,
+                                });
+                            }
+                        }
+                    }
+                }
             }
 
-            if want_type("CHARACTER") {
+            if need_char {
                 let mut stmt = conn.prepare(
                     "SELECT aks_id FROM characters_fts WHERE characters_fts MATCH ?1 LIMIT ?2",
                 )?;
                 let rows =
-                    stmt.query_map(params![fts_query, fetch_limit], |r| r.get::<_, String>(0))?;
+                    stmt.query_map(params![fts_query, fts_limit], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     let aks_id = row?;
                     if seen.insert(("CHARACTER".to_string(), aks_id.clone())) {
@@ -470,13 +563,30 @@ impl ArchiveDb {
                         });
                     }
                 }
+                if !results.iter().any(|r| r.entity_type == "CHARACTER") {
+                    if let Some((rev, _)) = romaji_variants.first() {
+                        let rev_fts = format!("\"{}\"", rev.replace('"', "\"\""));
+                        let rows =
+                            stmt.query_map(params![rev_fts, fts_limit], |r| r.get::<_, String>(0))?;
+                        for row in rows {
+                            let aks_id = row?;
+                            if seen.insert(("CHARACTER".to_string(), aks_id.clone())) {
+                                results.push(RawSearchMatch {
+                                    entity_type: "CHARACTER".to_string(),
+                                    aks_id,
+                                    score: 0.69,
+                                });
+                            }
+                        }
+                    }
+                }
             }
 
-            if want_type("WORK") {
+            if need_work {
                 let mut stmt =
                     conn.prepare("SELECT aks_id FROM works_fts WHERE works_fts MATCH ?1 LIMIT ?2")?;
                 let rows =
-                    stmt.query_map(params![fts_query, fetch_limit], |r| r.get::<_, String>(0))?;
+                    stmt.query_map(params![fts_query, fts_limit], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     let aks_id = row?;
                     if seen.insert(("WORK".to_string(), aks_id.clone())) {

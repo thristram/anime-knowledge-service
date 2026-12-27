@@ -14,10 +14,10 @@ src/
 ├── api.rs             # Axum router, Bearer auth middleware, OpenAPI, HTTP /mcp
 ├── mcp.rs             # Read-only JSON-RPC 2.0 MCP server (stdio + HTTP)
 ├── bangumi/
-│   ├── codetables.rs  # Deterministic numeric -> enum decoders (UNKNOWN_<code> fallback)
+│   ├── codetables.rs  # Official bangumi/common numeric -> enum decoders (296 positions, UNKNOWN_<code> fallback)
 │   └── infobox.rs     # Wiki infobox parser (aliases, names, date, eps, website)
 ├── db/
-│   ├── mod.rs         # Text normalization & duration parser
+│   ├── mod.rs         # Text normalization, Romaji variants, prefix upper bound & duration parser
 │   ├── archive.rs     # Read-only snapshot SQLite (FTS5 + name_lookup + bidirectional graph)
 │   └── registry.rs    # RegistryStore trait + SQLite WAL implementation
 ├── ingest/

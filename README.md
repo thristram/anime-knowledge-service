@@ -104,3 +104,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0002](docs/adr/0002-dual-sqlite-and-r2-snapshots.md) | Dual SQLite + Cloudflare R2 snapshot distribution |
 | [ADR 0003](docs/adr/0003-opaque-deterministic-identity.md) | Opaque deterministic AKS IDs & legacy Host ID translation |
 | [ADR 0004](docs/adr/0004-offline-work-materialization-and-character-attribution.md) | Offline Work materialization & Character→Work attribution |
+| [ADR 0005](docs/adr/0005-search-latency-romaji-normalization-and-codetables.md) | Search latency, Romaji normalization, Work root fix & official position tables |

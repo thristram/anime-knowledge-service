@@ -132,9 +132,9 @@ fn write_fixture_archive(dir: &Path) -> std::path::PathBuf {
     .unwrap();
 
     let subject_persons = [
-        json!({"subject_id": 294993, "person_id": 5002, "position": 22}), // ANIMATION_STUDIO
-        json!({"subject_id": 294993, "person_id": 5001, "position": 19}), // credit on anime
-        json!({"subject_id": 900001, "person_id": 5001, "position": 4001}), // credit on game
+        json!({"subject_id": 294993, "person_id": 5002, "position": 67}), // ANIMATION_WORK
+        json!({"subject_id": 294993, "person_id": 5001, "position": 54}), // PRODUCER
+        json!({"subject_id": 900001, "person_id": 5001, "position": 1001}), // DEVELOPER (game)
     ];
     fs::write(
         dir.join("subject-persons.jsonlines"),
@@ -755,10 +755,10 @@ async fn bl2_work_materialization_and_character_attribution() {
     .unwrap();
 
     let subject_persons = [
-        json!({"subject_id": 2585, "person_id": 390, "position": 22}),
-        json!({"subject_id": 51928, "person_id": 390, "position": 22}),
-        json!({"subject_id": 262940, "person_id": 390, "position": 22}),
-        json!({"subject_id": 9956, "person_id": 390, "position": 22}),
+        json!({"subject_id": 2585, "person_id": 390, "position": 67}),
+        json!({"subject_id": 51928, "person_id": 390, "position": 67}),
+        json!({"subject_id": 262940, "person_id": 390, "position": 67}),
+        json!({"subject_id": 9956, "person_id": 390, "position": 67}),
     ];
     fs::write(
         dir.join("subject-persons.jsonlines"),
@@ -1007,4 +1007,225 @@ async fn bl2_work_materialization_and_character_attribution() {
     let ch = &mcp_call.result.unwrap()["structuredContent"]["character"];
     assert_eq!(ch["primaryWork"]["id"], index_work_id);
     assert_eq!(ch["workAppearances"]["total"], 2);
+}
+
+#[tokio::test]
+async fn bl9_search_romaji_codetables_and_work_root_selection() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // Bocchi the Rock! fixture mimicking real Bangumi relations:
+    // TV S1 (2022) has a future prequel movie (2027), recap movie Re: (2024), and TV S2 (no date).
+    let subjects = [
+        json!({"id": 328609, "type": 2, "platform": 1, "name": "ぼっち・ざ・ろっく！", "name_cn": "孤独摇滚！", "date": "2022-10-08", "eps": 12, "score": 8.4}),
+        json!({"id": 438319, "type": 2, "platform": 3, "name": "劇場総集編ぼっち・ざ・ろっく！ Re:", "name_cn": "剧场总集篇孤独摇滚！ Re:", "date": "2024-06-07", "eps": 1}),
+        json!({"id": 500001, "type": 2, "platform": 3, "name": "映画ぼっち・ざ・ろっく！前日譚", "name_cn": "电影 孤独摇滚！前日谈", "date": "2027-01-01", "eps": 1}),
+        json!({"id": 500002, "type": 2, "platform": 1, "name": "ぼっち・ざ・ろっく！ 第2期", "name_cn": "孤独摇滚！第二季"}),
+    ];
+    fs::write(
+        archive_dir.join("subject.jsonlines"),
+        subjects
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let relations = [
+        json!({"subject_id": 328609, "related_subject_id": 438319, "relation_type": 4}), // SUMMARY
+        json!({"subject_id": 438319, "related_subject_id": 328609, "relation_type": 5}), // FULL_STORY
+        json!({"subject_id": 328609, "related_subject_id": 500001, "relation_type": 2}), // PREQUEL (future!)
+        json!({"subject_id": 328609, "related_subject_id": 500002, "relation_type": 3}), // SEQUEL
+    ];
+    fs::write(
+        archive_dir.join("subject-relations.jsonlines"),
+        relations
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let persons = [
+        json!({"id": 32356, "type": 2, "name": "CloverWorks", "career": ["producer"]}),
+        json!({"id": 10001, "type": 1, "name": "辻俊一", "infobox": "|别名={\n[Tsuji shunichi]\n}\n"}),
+        json!({"id": 10002, "type": 1, "name": "加藤穂乃伽", "infobox": "|别名={\n[Katou Honoka]\n}\n"}),
+    ];
+    fs::write(
+        archive_dir.join("person.jsonlines"),
+        persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_persons = [
+        json!({"subject_id": 328609, "person_id": 32356, "position": 67}), // Animation Work
+        json!({"subject_id": 328609, "person_id": 10001, "position": 87}), // Animation Producer
+        json!({"subject_id": 328609, "person_id": 10002, "position": 84}), // Design Manager
+        json!({"subject_id": 328609, "person_id": 10002, "position": 3}),  // Script/Screenplay
+    ];
+    fs::write(
+        archive_dir.join("subject-persons.jsonlines"),
+        subject_persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let characters = [
+        json!({"id": 60001, "role": 1, "name": "桜島麻衣", "infobox": "|别名={\n[Sakurajima Mai]\n}\n"}),
+        json!({"id": 60002, "role": 1, "name": "梓川咲太", "infobox": "|别名={\n[Azusagawa Sakuta]\n}\n"}),
+    ];
+    fs::write(
+        archive_dir.join("character.jsonlines"),
+        characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let data_root = tmp.path().join("data");
+    let config = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        auth_token: None,
+        data_root: data_root.clone(),
+        max_body_bytes: 2 * 1024 * 1024,
+        snapshot_source: SnapshotSourceMode::Local,
+        snapshot_poll_seconds: 0,
+        bangumi_archive_release_url: String::new(),
+        fribb_anime_lists_url: String::new(),
+        r2: None,
+        providers: ProviderConfig {
+            bgm_api_base: "http://127.0.0.1:9".into(),
+            bgm_next_api_base: "http://127.0.0.1:9".into(),
+            bgm_access_token: None,
+            bgm_user_agent: "aks-test".into(),
+            tmdb_api_base: "http://127.0.0.1:9".into(),
+            tmdb_access_token: None,
+            jikan_api_base: "http://127.0.0.1:9".into(),
+            timeout_ms: 500,
+            negative_cache_ttl_secs: 60,
+            live_cache_ttl_secs: 60,
+            failure_threshold: 5,
+            open_seconds: 60,
+        },
+    };
+    let registry = Arc::new(SqliteRegistryStore::open(&config.registry_db_path()).unwrap());
+    let snapshots = Arc::new(SnapshotManager::new(config.clone(), registry.clone()).unwrap());
+    snapshots.initialize().await.unwrap();
+    snapshots
+        .build_and_activate_local(&archive_dir, "bl9-test", None, false)
+        .await
+        .unwrap();
+    let service = Arc::new(AksService::new(config, snapshots, registry));
+    let app = build_router(service);
+
+    // 1. Bocchi TV S1 (328609) must be elected as Work root instead of recap movie Re: (438319) or future movie (500001)
+    let bocchi_s1 = aks_subject_id_from_bgm(328609);
+    let (st, subj) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/subjects/{bocchi_s1}?include=work"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(subj["data"]["work"]["names"]["zh"], "孤独摇滚！");
+
+    // 2. Western-order English Romaji names hit Japanese-order & long-vowel Bangumi aliases
+    for (query, etype, expected_name) in [
+        ("Mai Sakurajima", "CHARACTER", "桜島麻衣"),
+        ("Sakuta Azusagawa", "CHARACTER", "梓川咲太"),
+        ("Honoka Kato", "PERSON", "加藤穂乃伽"),
+    ] {
+        let (st, res) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/search")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": query,
+                        "entityTypes": [etype],
+                        "limit": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hits = res["data"]["results"].as_array().unwrap();
+        assert!(
+            !hits.is_empty(),
+            "Expected Romaji hit for '{query}' ({etype})"
+        );
+        let first = &hits[0];
+        let got_name = if etype == "CHARACTER" {
+            first["character"]["names"]["original"].as_str().unwrap()
+        } else {
+            first["person"]["names"]["original"].as_str().unwrap()
+        };
+        assert_eq!(got_name, expected_name);
+    }
+
+    // 3. Official Bangumi staff position labels (no Unknown (67/87/84))
+    let cw_id = aks_person_id_from_bgm(32356);
+    let (_, cw) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/people/{cw_id}?include=workCredits"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        cw["data"]["workCredits"]["items"][0]["roleLabels"][0],
+        "Animation Work"
+    );
+
+    let tsuji_id = aks_person_id_from_bgm(10001);
+    let (_, tsuji) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/people/{tsuji_id}?include=workCredits"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        tsuji["data"]["workCredits"]["items"][0]["roleLabels"][0],
+        "Animation Producer"
+    );
+
+    let kato_id = aks_person_id_from_bgm(10002);
+    let (_, kato) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/people/{kato_id}?include=workCredits"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let labels: Vec<&str> = kato["data"]["workCredits"]["items"][0]["roleLabels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"Design Manager"));
+    assert!(labels.contains(&"Script/Screenplay"));
 }

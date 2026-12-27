@@ -21,13 +21,17 @@ CI (`.github/workflows/ci-and-docker.yml`) runs formatting, strict Clippy, and a
 | `legacy_host_subject_and_episode_roundtrip` | `src/identity.rs` | Legacy Host subject decode and episode encode inversion |
 | `legacy_known_vectors` | `src/identity.rs` | Exact numeric parity with `uniqueIdHelper.js` |
 | `unknown_codes_are_never_fabricated` | `src/bangumi/codetables.rs` | Unknown codes return `UNKNOWN_<code>` |
-| `known_codes_decode_cleanly` | `src/bangumi/codetables.rs` | Media, platform, relation, strong-relation, episode decoders |
+| `known_codes_decode_cleanly` | `src/bangumi/codetables.rs` | Media, platform, relation, strong-relation, episode, and official staff position decoders |
 | `parses_multiline_infobox` | `src/bangumi/infobox.rs` | Multiline alias block, zh/en names, air date, eps, website, duration |
+| `test_prefix_upper_bound_and_romaji_variants` | `src/db/mod.rs` | Unicode prefix upper bounds, long-vowel folding, and 2-word Romaji order reversal/expansion |
+| `test_normalize_r2_endpoint_strips_bucket_suffix` | `src/config.rs` | Strips accidental trailing `/{bucket}` from `R2_ENDPOINT` |
+| `test_select_latest_bangumi_asset_*` / `test_extract_fribb_*` | `src/ingest/bangumi.rs` | Latest non-partial Bangumi dump selection and Fribb object/scalar TMDB parsing |
 
 ### End-to-End Integration Tests (`tests/aks_integration.rs`)
 
 1. **`full_m1_m2_end_to_end`** builds a synthetic multi-media Bangumi fixture + Fribb mappings JSON, spins up local mock servers for Bangumi, TMDB, Jikan, and Cloudflare R2, and verifies retention rules, R2 SigV4+zstd hot pull, health/ready/OpenAPI/auth, short CJK & live fallback search, cross-media person graph, legacy ID translation, `MANUAL_PINNED` precedence & redirects, Work proposals, and MCP JSON-RPC.
 2. **`bl2_work_materialization_and_character_attribution`** builds the *Railgun / Index / Accelerator / Manga* fixture with *Mikoto Misaka*, *Rina Sato*, and *J.C.STAFF*, and verifies offline Work materialization (`works_fts` search by season title `超电磁炮S`), `subject.workId`/`work`, Character `workAppearances` filtering (`ANIME` + `MAIN,SUPPORTING`), `SPINOFF` cross-work link, `MANUAL_PINNED` primary-work override, `PUT /v1/works/{work_id}` override, Person `workCredits` deduplication, and MCP `aks_get_character` `groupByWork=true` default.
+3. **`bl9_search_romaji_codetables_and_work_root_selection`** verifies *Bocchi the Rock!* elects TV S1 over recap movie `Re:` and a future prequel movie, Western-order English Romaji names (`Mai Sakurajima`, `Sakuta Azusagawa`, `Honoka Kato`) match Bangumi aliases, and official Bangumi staff position codes (`67`, `87`, `84`, `3`) decode to real labels.
 
 ## Release Verification Checklist
 

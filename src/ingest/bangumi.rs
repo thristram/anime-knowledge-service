@@ -14,7 +14,7 @@ use crate::bangumi::codetables::{
 };
 use crate::bangumi::infobox::{normalize_bangumi_date, parse_infobox};
 use crate::db::archive::{ArchiveCounts, ArchiveDb, ARCHIVE_SCHEMA_SQL, ARCHIVE_SCHEMA_VERSION};
-use crate::db::normalize_search_text;
+use crate::db::{fold_romaji_long_vowels, is_latin_text, normalize_search_text};
 use crate::identity::{
     aks_character_id_from_bgm, aks_episode_id_from_bgm, aks_person_id_from_bgm,
     aks_subject_id_from_bgm, aks_work_id,
@@ -434,14 +434,28 @@ pub fn build_archive_db(
                 let n = normalize_search_text(text);
                 if !n.is_empty() && seen.insert(n.clone()) {
                     insert_lookup.execute(params![n, aks_id, 0.9])?;
-                    norm_parts.push(n);
+                    norm_parts.push(n.clone());
+                }
+                if is_latin_text(text) {
+                    let folded = fold_romaji_long_vowels(&n);
+                    if !folded.is_empty() && folded != n && seen.insert(folded.clone()) {
+                        insert_lookup.execute(params![folded, aks_id, 0.78])?;
+                        norm_parts.push(folded);
+                    }
                 }
             }
             for alias in &aliases {
                 let n = normalize_search_text(alias);
                 if !n.is_empty() && seen.insert(n.clone()) {
                     insert_lookup.execute(params![n, aks_id, 0.65])?;
-                    norm_parts.push(n);
+                    norm_parts.push(n.clone());
+                }
+                if is_latin_text(alias) {
+                    let folded = fold_romaji_long_vowels(&n);
+                    if !folded.is_empty() && folded != n && seen.insert(folded.clone()) {
+                        insert_lookup.execute(params![folded, aks_id, 0.60])?;
+                        norm_parts.push(folded);
+                    }
                 }
             }
             if !norm_parts.is_empty() {
@@ -527,14 +541,28 @@ pub fn build_archive_db(
                 let n = normalize_search_text(text);
                 if !n.is_empty() && seen.insert(n.clone()) {
                     insert_lookup.execute(params![n, aks_id, 0.85])?;
-                    norm_parts.push(n);
+                    norm_parts.push(n.clone());
+                }
+                if is_latin_text(text) {
+                    let folded = fold_romaji_long_vowels(&n);
+                    if !folded.is_empty() && folded != n && seen.insert(folded.clone()) {
+                        insert_lookup.execute(params![folded, aks_id, 0.78])?;
+                        norm_parts.push(folded);
+                    }
                 }
             }
             for alias in &aliases {
                 let n = normalize_search_text(alias);
                 if !n.is_empty() && seen.insert(n.clone()) {
                     insert_lookup.execute(params![n, aks_id, 0.6])?;
-                    norm_parts.push(n);
+                    norm_parts.push(n.clone());
+                }
+                if is_latin_text(alias) {
+                    let folded = fold_romaji_long_vowels(&n);
+                    if !folded.is_empty() && folded != n && seen.insert(folded.clone()) {
+                        insert_lookup.execute(params![folded, aks_id, 0.56])?;
+                        norm_parts.push(folded);
+                    }
                 }
             }
             if !norm_parts.is_empty() {
@@ -1014,7 +1042,8 @@ fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result
     }
 
     let mut strong_adj: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut has_internal_prequel: HashSet<i64> = HashSet::new();
+    let mut is_summary_node: HashSet<i64> = HashSet::new();
+    let mut is_side_story_node: HashSet<i64> = HashSet::new();
     let mut all_anime_edges: Vec<(i64, i64, String)> = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -1037,12 +1066,47 @@ fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result
             if is_strong_work_relation(&rel_code) {
                 strong_adj.entry(s).or_default().push(rs);
                 strong_adj.entry(rs).or_default().push(s);
-                if rel_code == "PREQUEL" {
-                    has_internal_prequel.insert(s);
-                } else if rel_code == "SEQUEL" {
-                    has_internal_prequel.insert(rs);
+                match rel_code.as_str() {
+                    "SUMMARY" => {
+                        is_summary_node.insert(rs);
+                    }
+                    "FULL_STORY" => {
+                        is_summary_node.insert(s);
+                    }
+                    "SIDE_STORY" => {
+                        is_side_story_node.insert(rs);
+                    }
+                    "MAIN_STORY" => {
+                        is_side_story_node.insert(s);
+                    }
+                    _ => {}
                 }
             }
+        }
+    }
+
+    // Only count a prequel as disqualifying if it is itself a main entry (not summary/side story)
+    // and aired on or before the sequel (prevents future prequel movies from demoting TV S1).
+    let mut has_earlier_prequel: HashSet<i64> = HashSet::new();
+    for (s, rs, rel_code) in &all_anime_edges {
+        let (prequel_id, sequel_id) = match rel_code.as_str() {
+            "PREQUEL" => (*rs, *s),
+            "SEQUEL" => (*s, *rs),
+            _ => continue,
+        };
+        if is_summary_node.contains(&prequel_id) || is_side_story_node.contains(&prequel_id) {
+            continue;
+        }
+        let pre_date = nodes[&prequel_id].air_date.as_deref();
+        let seq_date = nodes[&sequel_id].air_date.as_deref();
+        let is_earlier = match (pre_date, seq_date) {
+            (Some(pd), Some(sd)) => pd <= sd,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => prequel_id < sequel_id,
+        };
+        if is_earlier {
+            has_earlier_prequel.insert(sequel_id);
         }
     }
 
@@ -1101,8 +1165,10 @@ fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result
                 .min_by_key(|&&id| {
                     let n = &nodes[&id];
                     (
-                        u8::from(has_internal_prequel.contains(&id)),
+                        u8::from(is_summary_node.contains(&id)),
+                        u8::from(is_side_story_node.contains(&id)),
                         u8::from(n.format != "TV"),
+                        u8::from(has_earlier_prequel.contains(&id)),
                         n.air_date.as_deref().unwrap_or("9999-99-99"),
                         id,
                     )

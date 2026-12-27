@@ -136,3 +136,23 @@ Live sync run `#52043990882` revealed that upstream `Fribb/anime-lists` `anime-l
 
 **Done when**
 - Weekly R2 snapshots populate non-zero offline `community_mappings` linking Bangumi IDs to TMDB/MAL/AniList IDs.
+
+---
+
+## BL-9 — Search Latency, Romaji Name Normalization, Work Root Selection & Official Bangumi Position Tables *(Implemented)*
+
+> **Status**: Implemented in `src/bangumi/codetables.rs`, `src/db/mod.rs`, `src/db/archive.rs`, and `src/ingest/bangumi.rs`. See [ADR 0005](adr/0005-search-latency-romaji-normalization-and-codetables.md).
+
+**Problem**  
+The *CloverWorks Industry Panel* stress test on the 724k-subject snapshot revealed:
+1. *Bocchi the Rock!* elected its 2024 recap movie (`Re:`) as canonical Work root instead of 2022 TV S1.
+2. Common anime staff positions (`67`, `87`, `84`, `56`, `42`, `125`) rendered as `Unknown (<code>)`.
+3. Western-order English Romaji names (`Mai Sakurajima`, `Sakuta Azusagawa`, `Honoka Kato`) missed Japanese-order / long-vowel Bangumi aliases (`Sakurajima Mai`, `Azusagawa Sakuta`, `Katou Honoka`).
+4. Search averaged ~400 ms per request due to `WHERE norm_text = ?1 OR norm_text LIKE ?2` scanning `name_lookup`.
+
+**Tasks**
+- [x] Fix Work root election to deprioritize `SUMMARY`/`SIDE_STORY` entries and only count earlier-aired prequels.
+- [x] Import all 296 official `bangumi/common/subject_staffs.yml` position codes across Anime, Game, Book, Music, and Real.
+- [x] Add query-time 2-word Romaji reversal + long-vowel folding/expansion and ingest-time folded `name_lookup` indexing for `PERSON`/`CHARACTER`.
+- [x] Replace `OR LIKE` scan with exact B-tree lookup + exclusive upper-bound range scan + FTS5 short-circuiting.
+- [x] Add unit tests, integration test (`bl9_search_romaji_codetables_and_work_root_selection`), and re-benchmark against the live 724k-subject archive.
