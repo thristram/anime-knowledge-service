@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bangumi::codetables::{
@@ -702,18 +701,8 @@ pub fn build_archive_db(
     // 6. Optional Fribb anime-lists community mapping file
     if let Some(map_path) = mappings_json_path {
         if map_path.is_file() {
-            #[derive(Deserialize)]
-            struct FribbEntry {
-                bangumi_id: Option<i64>,
-                mal_id: Option<i64>,
-                anilist_id: Option<i64>,
-                anidb_id: Option<i64>,
-                themoviedb_id: Option<i64>,
-                #[serde(rename = "type")]
-                kind: Option<String>,
-            }
             let content = std::fs::read_to_string(map_path)?;
-            let entries: Vec<FribbEntry> = serde_json::from_str(&content).with_context(|| {
+            let entries: Vec<Value> = serde_json::from_str(&content).with_context(|| {
                 format!("Invalid Fribb mappings JSON at {}", map_path.display())
             })?;
             let tx = conn.transaction()?;
@@ -721,28 +710,30 @@ pub fn build_archive_db(
                 "INSERT OR REPLACE INTO community_mappings (bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type)
                  VALUES (?1,?2,?3,?4,?5,?6)",
             )?;
-            for e in entries {
-                let Some(bgm_id) = e.bangumi_id.filter(|&id| id > 0) else {
+            let mut inserted = 0usize;
+            for entry in &entries {
+                let Some(obj) = entry.as_object() else {
                     continue;
                 };
-                let tmdb_type = e.kind.as_deref().map(|k| {
-                    if k.eq_ignore_ascii_case("MOVIE") {
-                        "movie"
-                    } else {
-                        "tv"
-                    }
-                });
+                let Some(bgm_id) = extract_optional_i64(obj.get("bangumi_id")) else {
+                    continue;
+                };
+                let mal_id = extract_optional_i64(obj.get("mal_id"));
+                let anilist_id = extract_optional_i64(obj.get("anilist_id"));
+                let anidb_id = extract_optional_i64(obj.get("anidb_id"));
+                let (tmdb_id, tmdb_type) = extract_fribb_tmdb(entry);
                 stmt.execute(params![
-                    bgm_id,
-                    e.mal_id,
-                    e.anilist_id,
-                    e.anidb_id,
-                    e.themoviedb_id,
-                    tmdb_type
+                    bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type
                 ])?;
+                inserted += 1;
             }
             drop(stmt);
             tx.commit()?;
+            tracing::info!(
+                total_entries = entries.len(),
+                mapped_bangumi = inserted,
+                "Processed Fribb community mappings"
+            );
         }
     }
 
@@ -777,6 +768,124 @@ pub fn build_archive_db(
     ArchiveDb::smoke_test(output_db_path)
 }
 
+fn extract_optional_i64(val: Option<&Value>) -> Option<i64> {
+    match val? {
+        Value::Number(n) => n.as_i64().filter(|&id| id > 0),
+        Value::String(s) => s.trim().parse::<i64>().ok().filter(|&id| id > 0),
+        Value::Array(arr) => arr.iter().find_map(|item| extract_optional_i64(Some(item))),
+        _ => None,
+    }
+}
+
+fn extract_fribb_tmdb(row: &Value) -> (Option<i64>, Option<&'static str>) {
+    let Some(val) = row.get("themoviedb_id") else {
+        return (None, None);
+    };
+    match val {
+        Value::Object(map) => {
+            if let Some(id) = extract_optional_i64(map.get("tv")) {
+                (Some(id), Some("tv"))
+            } else if let Some(id) = extract_optional_i64(map.get("movie")) {
+                (Some(id), Some("movie"))
+            } else {
+                (None, None)
+            }
+        }
+        other => {
+            let Some(id) = extract_optional_i64(Some(other)) else {
+                return (None, None);
+            };
+            let is_movie = row
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|k| k.eq_ignore_ascii_case("MOVIE"))
+                .unwrap_or(false);
+            (Some(id), Some(if is_movie { "movie" } else { "tv" }))
+        }
+    }
+}
+
+const MIN_FULL_DUMP_BYTES: u64 = 50_000_000;
+
+fn derive_bangumi_version(asset_name: &str, release: &Value) -> String {
+    if let Some(v) = asset_name
+        .strip_prefix("dump-")
+        .and_then(|s| s.strip_suffix(".zip"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return v.to_string();
+    }
+    if let Some(tag) = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('v').replace(['/', ' '], "-"))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("archive"))
+    {
+        return tag;
+    }
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// Select the latest valid Bangumi Archive zip asset and derive a snapshot version string.
+/// Supports both GitHub release JSON (rolling `archive` tag with oldest-to-newest assets)
+/// and direct asset JSON (such as `bangumi/Archive/master/aux/latest.json`).
+pub(crate) fn select_latest_bangumi_asset(release: &Value) -> Result<(String, String)> {
+    if let (Some(name), Some(url)) = (
+        release
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty()),
+        release
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        let version = derive_bangumi_version(name, release);
+        return Ok((version, url.to_string()));
+    }
+
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .context("No assets found in latest bangumi/Archive release")?;
+
+    let zip_candidates: Vec<(&str, &str, u64, &str)> = assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name")?.as_str()?.trim();
+            let url = a.get("browser_download_url")?.as_str()?.trim();
+            if !name.ends_with(".zip") || url.is_empty() {
+                return None;
+            }
+            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let updated_at = a.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+            Some((name, url, size, updated_at))
+        })
+        .collect();
+
+    let full_dumps: Vec<_> = zip_candidates
+        .iter()
+        .copied()
+        .filter(|(name, _, size, _)| name.starts_with("dump-") && *size >= MIN_FULL_DUMP_BYTES)
+        .collect();
+
+    let pool = if full_dumps.is_empty() {
+        &zip_candidates
+    } else {
+        &full_dumps
+    };
+
+    let (chosen_name, chosen_url, _, _) = pool
+        .iter()
+        .copied()
+        .max_by(|a, b| (a.0, a.3).cmp(&(b.0, b.3)))
+        .context("No .zip asset found in latest bangumi/Archive release")?;
+
+    let version = derive_bangumi_version(chosen_name, release);
+    Ok((version, chosen_url.to_string()))
+}
+
 /// Download latest bangumi/Archive GitHub release zip + Fribb anime-lists JSON and extract into `extract_dir`.
 pub async fn download_latest_bangumi_archive(
     release_api_url: &str,
@@ -796,39 +905,23 @@ pub async fn download_latest_bangumi_archive(
         }
     }
     let release: Value = req.send().await?.error_for_status()?.json().await?;
-    let version = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_start_matches('v').replace(['/', ' '], "-"))
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
-    tracing::info!(version = %version, "Resolved latest bangumi/Archive release");
-
-    let asset_url = release
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|a| {
-                let name = a.get("name")?.as_str()?;
-                if name.ends_with(".zip") {
-                    a.get("browser_download_url")?.as_str().map(String::from)
-                } else {
-                    None
-                }
-            })
-        })
-        .context("No .zip asset found in latest bangumi/Archive release")?;
+    let (version, asset_url) = select_latest_bangumi_asset(&release)?;
+    tracing::info!(version = %version, asset_url = %asset_url, "Resolved latest bangumi/Archive release asset");
 
     let zip_path = download_dir.join(format!("bangumi-{version}.zip"));
     let resp = client.get(&asset_url).send().await?.error_for_status()?;
     let mut file = File::create(&zip_path)?;
     use futures_util::StreamExt;
     use std::io::Write;
+    let mut downloaded_bytes = 0u64;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
+        downloaded_bytes += bytes.len() as u64;
         file.write_all(&bytes)?;
     }
     drop(file);
+    tracing::info!(version = %version, bytes = downloaded_bytes, "Downloaded Bangumi Archive zip");
 
     let extract_dir = download_dir.join(format!("extract-{version}"));
     if extract_dir.exists() {
@@ -837,6 +930,7 @@ pub async fn download_latest_bangumi_archive(
     std::fs::create_dir_all(&extract_dir)?;
     let zip_file = File::open(&zip_path)?;
     let mut archive = zip::ZipArchive::new(zip_file)?;
+    let mut extracted_files = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
@@ -850,7 +944,9 @@ pub async fn download_latest_bangumi_archive(
         let out_path = extract_dir.join(filename);
         let mut out = File::create(&out_path)?;
         std::io::copy(&mut entry, &mut out)?;
+        extracted_files += 1;
     }
+    tracing::info!(version = %version, files = extracted_files, "Extracted Bangumi Archive zip");
 
     let mappings_path = download_dir.join("anime-list-full.json");
     let mappings_opt = match client.get(fribb_url).send().await {
@@ -1250,4 +1346,88 @@ fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result
     drop(ins_cw);
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_fribb_tmdb, extract_optional_i64, select_latest_bangumi_asset};
+    use serde_json::json;
+
+    #[test]
+    fn test_select_latest_bangumi_asset_picks_newest_non_partial_dump() {
+        let release = json!({
+            "tag_name": "archive",
+            "assets": [
+                {
+                    "name": "dump-2025-06-03.210251Z.7z",
+                    "size": 193031957u64,
+                    "updated_at": "2025-06-15T04:04:29Z",
+                    "browser_download_url": "https://example.com/old.7z"
+                },
+                {
+                    "name": "dump-2025-06-03.210251Z.zip",
+                    "size": 340421632u64,
+                    "updated_at": "2025-06-03T21:03:07Z",
+                    "browser_download_url": "https://example.com/old.zip"
+                },
+                {
+                    "name": "dump-2026-12-22.210341Z.zip",
+                    "size": 475217490u64,
+                    "updated_at": "2026-12-22T21:04:10Z",
+                    "browser_download_url": "https://example.com/latest.zip"
+                },
+                {
+                    "name": "dump-2026-12-23.000000Z.zip",
+                    "size": 10399744u64,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "browser_download_url": "https://example.com/partial.zip"
+                }
+            ]
+        });
+        let (version, url) = select_latest_bangumi_asset(&release).unwrap();
+        assert_eq!(version, "2026-12-22.210341Z");
+        assert_eq!(url, "https://example.com/latest.zip");
+    }
+
+    #[test]
+    fn test_select_latest_bangumi_asset_supports_aux_latest_json() {
+        let asset = json!({
+            "name": "dump-2026-12-22.210341Z.zip",
+            "size": 475217490u64,
+            "browser_download_url": "https://github.com/bangumi/Archive/releases/download/archive/dump-2026-12-22.210341Z.zip"
+        });
+        let (version, url) = select_latest_bangumi_asset(&asset).unwrap();
+        assert_eq!(version, "2026-12-22.210341Z");
+        assert!(url.ends_with("dump-2026-12-22.210341Z.zip"));
+    }
+
+    #[test]
+    fn test_extract_fribb_handles_object_and_scalar_tmdb() {
+        let tv = json!({
+            "type": "TV",
+            "themoviedb_id": { "tv": 26209 }
+        });
+        assert_eq!(extract_fribb_tmdb(&tv), (Some(26209), Some("tv")));
+        assert_eq!(extract_optional_i64(tv.get("bangumi_id")), None);
+
+        let movie_arr = json!({
+            "type": "MOVIE",
+            "themoviedb_id": { "movie": [12345, 67890] }
+        });
+        assert_eq!(extract_fribb_tmdb(&movie_arr), (Some(12345), Some("movie")));
+
+        let scalar_movie = json!({
+            "bangumi_id": "294993",
+            "type": "MOVIE",
+            "themoviedb_id": 999
+        });
+        assert_eq!(
+            extract_fribb_tmdb(&scalar_movie),
+            (Some(999), Some("movie"))
+        );
+        assert_eq!(
+            extract_optional_i64(scalar_movie.get("bangumi_id")),
+            Some(294993)
+        );
+    }
 }

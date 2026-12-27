@@ -60,6 +60,7 @@ jobs:
           R2_PREFIX: ${{ vars.R2_PREFIX || 'aks' }}
           R2_REGION: ${{ vars.R2_REGION || 'auto' }}
         run: |
+          set -euo pipefail
           mkdir -p "$AKS_DATA_ROOT"
           ./target/release/aks ingest fetch-bangumi --upload-r2 | tee "$RUNNER_TEMP/sync-output.txt"
           {

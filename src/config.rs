@@ -40,8 +40,14 @@ impl R2Config {
         let secret_access_key = env_non_empty("R2_SECRET_ACCESS_KEY")?;
         let prefix = env_or("R2_PREFIX", "aks").trim_matches('/').to_string();
         let region = env_or("R2_REGION", "auto");
+        let (normalized_endpoint, stripped_bucket) = normalize_r2_endpoint(&endpoint, &bucket);
+        if stripped_bucket {
+            tracing::warn!(
+                "R2_ENDPOINT included trailing '/{bucket}' suffix; stripping it to avoid double bucket path"
+            );
+        }
         Some(Self {
-            endpoint: endpoint.trim_end_matches('/').to_string(),
+            endpoint: normalized_endpoint,
             bucket,
             access_key_id,
             secret_access_key,
@@ -49,6 +55,18 @@ impl R2Config {
             region,
         })
     }
+}
+
+pub fn normalize_r2_endpoint(endpoint: &str, bucket: &str) -> (String, bool) {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let bucket_trimmed = bucket.trim().trim_matches('/');
+    if !bucket_trimmed.is_empty() {
+        let suffix = format!("/{bucket_trimmed}");
+        if let Some(stripped) = trimmed.strip_suffix(&suffix) {
+            return (stripped.trim_end_matches('/').to_string(), true);
+        }
+    }
+    (trimmed.to_string(), false)
 }
 
 #[derive(Debug, Clone)]
@@ -208,4 +226,35 @@ fn env_parse<T: FromStr>(key: &str, default: T) -> T {
     env_non_empty(key)
         .and_then(|v| v.parse::<T>().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_r2_endpoint;
+
+    #[test]
+    fn test_normalize_r2_endpoint_strips_bucket_suffix() {
+        assert_eq!(
+            normalize_r2_endpoint("https://abc123.r2.cloudflarestorage.com", "aks-snapshots"),
+            ("https://abc123.r2.cloudflarestorage.com".to_string(), false)
+        );
+        assert_eq!(
+            normalize_r2_endpoint("https://abc123.r2.cloudflarestorage.com/", "aks-snapshots"),
+            ("https://abc123.r2.cloudflarestorage.com".to_string(), false)
+        );
+        assert_eq!(
+            normalize_r2_endpoint(
+                "https://abc123.r2.cloudflarestorage.com/aks-snapshots",
+                "aks-snapshots"
+            ),
+            ("https://abc123.r2.cloudflarestorage.com".to_string(), true)
+        );
+        assert_eq!(
+            normalize_r2_endpoint(
+                "https://abc123.r2.cloudflarestorage.com/aks-snapshots/",
+                "aks-snapshots"
+            ),
+            ("https://abc123.r2.cloudflarestorage.com".to_string(), true)
+        );
+    }
 }
