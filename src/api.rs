@@ -19,9 +19,10 @@ use crate::mcp::{handle_mcp_http, McpRequest};
 use crate::models::{
     ApiEnvelope, BatchSubjectsRequest, BatchSubjectsResponse, Character, Episode, EpisodesResponse,
     HealthResponse, IngestStatusResponse, IngestTriggerRequest, IngestTriggerResponse, Person,
-    ProposeWorksRequest, ProposeWorksResponse, ReadyResponse, ResolveExternalRequest,
-    ResolveExternalResponse, SearchRequest, SearchResponse, StatusResponse, Subject,
-    SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest, UpsertMappingResponse, Work,
+    PinCharacterPrimaryWorkRequest, PinCharacterPrimaryWorkResponse, ProposeWorksRequest,
+    ProposeWorksResponse, ReadyResponse, ResolveExternalRequest, ResolveExternalResponse,
+    SearchRequest, SearchResponse, StatusResponse, Subject, SyncSubjectRequest,
+    SyncSubjectResponse, UpsertMappingRequest, UpsertMappingResponse, UpsertWorkRequest, Work,
 };
 use crate::service::AksService;
 
@@ -38,6 +39,7 @@ use crate::service::AksService;
         status,
         search,
         get_work,
+        upsert_work,
         propose_works,
         get_subject,
         batch_subjects,
@@ -47,6 +49,7 @@ use crate::service::AksService;
         get_episode,
         get_person,
         get_character,
+        pin_character_primary_work,
         resolve_external,
         ingest_status,
         ingest_trigger,
@@ -61,7 +64,7 @@ pub fn build_router(service: Arc<AksService>) -> Router {
     let v1_routes = Router::new()
         .route("/status", get(status))
         .route("/search", post(search))
-        .route("/works/{work_id}", get(get_work))
+        .route("/works/{work_id}", get(get_work).put(upsert_work))
         .route("/works/propose", post(propose_works))
         .route("/subjects/batch", post(batch_subjects))
         .route("/subjects/{subject_id}", get(get_subject))
@@ -74,6 +77,10 @@ pub fn build_router(service: Arc<AksService>) -> Router {
         .route("/episodes/{episode_id}", get(get_episode))
         .route("/people/{person_id}", get(get_person))
         .route("/characters/{character_id}", get(get_character))
+        .route(
+            "/characters/{character_id}/primary-work",
+            put(pin_character_primary_work),
+        )
         .route("/resolve/external", post(resolve_external))
         .route("/admin/ingest/status", get(ingest_status))
         .route("/admin/ingest/trigger", post(ingest_trigger))
@@ -295,6 +302,7 @@ async fn get_person(
 struct CharacterQuery {
     include: Option<String>,
     media_types: Option<String>,
+    roles: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
@@ -307,14 +315,38 @@ async fn get_character(
 ) -> AksResult<Json<ApiEnvelope<Character>>> {
     let includes = split_csv(q.include.as_deref());
     let media_types = split_csv(q.media_types.as_deref());
+    let roles = split_csv(q.roles.as_deref());
     let (meta, data) = service
         .get_character(
             &character_id,
             &includes,
             &media_types,
+            &roles,
             q.limit.unwrap_or(20),
             q.cursor.as_deref(),
         )
+        .await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(put, path = "/v1/works/{work_id}", request_body = UpsertWorkRequest, responses((status = 200, body = ApiEnvelope<Work>)))]
+async fn upsert_work(
+    State(service): State<Arc<AksService>>,
+    Path(work_id): Path<String>,
+    Json(req): Json<UpsertWorkRequest>,
+) -> AksResult<Json<ApiEnvelope<Work>>> {
+    let (meta, data) = service.upsert_work(&work_id, &req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(put, path = "/v1/characters/{character_id}/primary-work", request_body = PinCharacterPrimaryWorkRequest, responses((status = 200, body = ApiEnvelope<PinCharacterPrimaryWorkResponse>)))]
+async fn pin_character_primary_work(
+    State(service): State<Arc<AksService>>,
+    Path(character_id): Path<String>,
+    Json(req): Json<PinCharacterPrimaryWorkRequest>,
+) -> AksResult<Json<ApiEnvelope<PinCharacterPrimaryWorkResponse>>> {
+    let (meta, data) = service
+        .pin_character_primary_work(&character_id, &req)
         .await?;
     Ok(Json(ApiEnvelope::new(meta, data)))
 }

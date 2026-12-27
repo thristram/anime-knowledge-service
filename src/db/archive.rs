@@ -11,12 +11,13 @@ use crate::bangumi::codetables::{
 };
 use crate::db::{normalize_search_text, parse_duration_to_seconds};
 use crate::models::{
-    build_external_url, CharacterAppearanceEdge, CharacterSummary, CreditEdge, Episode,
-    ExternalRef, LocalizedNames, MappingStatus, PersonSummary, RelationEdge, StaffEdge,
-    SubjectCharacterEdge, SubjectSummary, TagCount, VoicedCharacterEdge,
+    build_external_url, CharacterAppearanceEdge, CharacterSummary, CharacterWorkAppearance,
+    CreditEdge, Episode, ExternalRef, LocalizedNames, MappingStatus, PersonSummary,
+    PersonWorkCredit, RelationEdge, StaffEdge, SubjectCharacterEdge, SubjectSummary, TagCount,
+    VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
 };
 
-pub const ARCHIVE_SCHEMA_VERSION: &str = "1";
+pub const ARCHIVE_SCHEMA_VERSION: &str = "2";
 
 pub const ARCHIVE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -164,10 +165,60 @@ CREATE VIRTUAL TABLE IF NOT EXISTS characters_fts USING fts5(
     norm_text,
     tokenize='trigram'
 );
+
+CREATE TABLE IF NOT EXISTS archive_works (
+    aks_work_id TEXT PRIMARY KEY,
+    root_bgm_id INTEGER NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    name_cn TEXT,
+    name_en TEXT,
+    aliases_json TEXT NOT NULL,
+    summary TEXT,
+    first_air_year INTEGER,
+    member_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS archive_work_members (
+    subject_aks_id TEXT PRIMARY KEY,
+    subject_bgm_id INTEGER NOT NULL UNIQUE,
+    work_aks_id TEXT NOT NULL,
+    relation_to_work TEXT NOT NULL,
+    air_date TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_archive_work_members_work ON archive_work_members(work_aks_id);
+
+CREATE TABLE IF NOT EXISTS archive_work_relations (
+    work_aks_id TEXT NOT NULL,
+    related_work_aks_id TEXT NOT NULL,
+    relation_code TEXT NOT NULL,
+    PRIMARY KEY (work_aks_id, related_work_aks_id, relation_code)
+);
+
+CREATE TABLE IF NOT EXISTS archive_character_works (
+    character_aks_id TEXT NOT NULL,
+    character_bgm_id INTEGER NOT NULL,
+    work_aks_id TEXT NOT NULL,
+    highest_role_code INTEGER NOT NULL,
+    highest_role TEXT NOT NULL,
+    media_types_json TEXT NOT NULL,
+    anime_member_count INTEGER NOT NULL,
+    matched_subject_ids_json TEXT NOT NULL,
+    prominence_score REAL NOT NULL,
+    is_default_primary INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_aks_id, work_aks_id)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_char_works_score ON archive_character_works(character_aks_id, prominence_score DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
+    aks_id UNINDEXED,
+    norm_text,
+    tokenize='trigram'
+);
 "#;
 
 #[derive(Debug, Clone)]
 pub struct ArchiveCounts {
+    pub works: i64,
     pub subjects: i64,
     pub episodes: i64,
     pub persons: i64,
@@ -240,6 +291,7 @@ impl ArchiveDb {
             .unwrap_or_else(|_| "unknown".to_string());
 
         let counts = ArchiveCounts {
+            works: count_table(&conn, "archive_works"),
             subjects: count_table(&conn, "subjects"),
             episodes: count_table(&conn, "episodes"),
             persons: count_table(&conn, "persons"),
@@ -282,6 +334,7 @@ impl ArchiveDb {
             anyhow::bail!("Smoke test failed: PRAGMA quick_check returned '{integrity}'");
         }
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM subjects_fts", [], |r| r.get(0))?;
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM works_fts", [], |r| r.get(0))?;
         Ok(db.counts)
     }
 
@@ -414,6 +467,23 @@ impl ArchiveDb {
                             entity_type: "CHARACTER".to_string(),
                             aks_id,
                             score: 0.70,
+                        });
+                    }
+                }
+            }
+
+            if want_type("WORK") {
+                let mut stmt =
+                    conn.prepare("SELECT aks_id FROM works_fts WHERE works_fts MATCH ?1 LIMIT ?2")?;
+                let rows =
+                    stmt.query_map(params![fts_query, fetch_limit], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let aks_id = row?;
+                    if seen.insert(("WORK".to_string(), aks_id.clone())) {
+                        results.push(RawSearchMatch {
+                            entity_type: "WORK".to_string(),
+                            aks_id,
+                            score: 0.74,
                         });
                     }
                 }
@@ -1142,6 +1212,361 @@ impl ArchiveDb {
                 items.push(edge);
             }
         }
+        Ok((items, total))
+    }
+
+    pub fn get_work_id_for_subject(&self, subject_aks_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT work_aks_id FROM archive_work_members WHERE subject_aks_id = ?1",
+                params![subject_aks_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn get_work_summary_by_aks_id(&self, work_id: &str) -> Result<Option<WorkSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT aks_work_id, name, name_cn, name_en, aliases_json, first_air_year
+                 FROM archive_works WHERE aks_work_id = ?1",
+                params![work_id],
+                |r| {
+                    let aliases_json: String = r.get(4)?;
+                    Ok(WorkSummary {
+                        id: r.get(0)?,
+                        names: LocalizedNames {
+                            original: r.get(1)?,
+                            zh: r.get(2)?,
+                            en: r.get(3)?,
+                            aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                        },
+                        first_air_year: r.get(5)?,
+                        images: None,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_work_by_aks_id(&self, work_id: &str) -> Result<Option<Work>> {
+        struct WorkHeader {
+            id: String,
+            name: String,
+            name_cn: Option<String>,
+            name_en: Option<String>,
+            aliases_json: String,
+            summary: Option<String>,
+            first_air_year: Option<i64>,
+        }
+        let conn = self.conn.lock().unwrap();
+        let header: Option<WorkHeader> = conn
+            .query_row(
+                "SELECT aks_work_id, name, name_cn, name_en, aliases_json, summary, first_air_year
+                 FROM archive_works WHERE aks_work_id = ?1",
+                params![work_id],
+                |r| {
+                    Ok(WorkHeader {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        name_cn: r.get(2)?,
+                        name_en: r.get(3)?,
+                        aliases_json: r.get(4)?,
+                        summary: r.get(5)?,
+                        first_air_year: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(WorkHeader {
+            id,
+            name,
+            name_cn,
+            name_en,
+            aliases_json,
+            summary,
+            first_air_year,
+        }) = header
+        else {
+            return Ok(None);
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT s.aks_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
+                    s.aliases_json, wm.air_date, wm.relation_to_work
+             FROM archive_work_members wm
+             JOIN subjects s ON s.aks_id = wm.subject_aks_id
+             WHERE wm.work_aks_id = ?1
+             ORDER BY CASE WHEN wm.relation_to_work = 'MAIN' THEN 0 ELSE 1 END,
+                      wm.air_date ASC NULLS LAST,
+                      s.bgm_id ASC",
+        )?;
+        let members = stmt
+            .query_map(params![id], |r| {
+                let m_aliases: String = r.get(6)?;
+                Ok(WorkMember {
+                    subject_id: r.get(0)?,
+                    media_type: r.get(1)?,
+                    format: r.get(2)?,
+                    names: LocalizedNames {
+                        original: r.get(3)?,
+                        zh: r.get(4)?,
+                        en: r.get(5)?,
+                        aliases: serde_json::from_str(&m_aliases).unwrap_or_default(),
+                    },
+                    air_date: r.get(7)?,
+                    relation_to_work: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(Some(Work {
+            id,
+            names: LocalizedNames {
+                original: name,
+                zh: name_cn,
+                en: name_en,
+                aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+            },
+            summary,
+            first_air_year,
+            images: None,
+            members,
+        }))
+    }
+
+    pub fn get_work_relations(&self, work_id: &str) -> Result<Vec<WorkRelationSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT relation_code, related_work_aks_id
+             FROM archive_work_relations
+             WHERE work_aks_id = ?1
+             ORDER BY relation_code ASC, related_work_aks_id ASC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![work_id], |r| {
+            Ok(WorkRelationSummary {
+                relation_code: r.get(0)?,
+                work_id: r.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_character_default_primary_work(
+        &self,
+        char_aks_id: &str,
+    ) -> Result<Option<WorkSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let work_id: Option<String> = conn
+            .query_row(
+                "SELECT work_aks_id FROM archive_character_works
+                 WHERE character_aks_id = ?1
+                 ORDER BY is_default_primary DESC, prominence_score DESC, work_aks_id ASC
+                 LIMIT 1",
+                params![char_aks_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        drop(conn);
+        match work_id {
+            Some(wid) => self.get_work_summary_by_aks_id(&wid),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_character_work_appearances(
+        &self,
+        char_aks_id: &str,
+        char_bgm_id: i64,
+        media_types: &[String],
+        roles: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<CharacterWorkAppearance>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT cw.work_aks_id, w.name, w.name_cn, w.name_en, w.aliases_json, w.first_air_year,
+                    cw.highest_role, cw.media_types_json, cw.anime_member_count,
+                    cw.matched_subject_ids_json, cw.prominence_score, cw.is_default_primary
+             FROM archive_character_works cw
+             JOIN archive_works w ON w.aks_work_id = cw.work_aks_id
+             WHERE cw.character_aks_id = ?1
+             ORDER BY cw.prominence_score DESC, cw.highest_role_code ASC, cw.anime_member_count DESC, w.first_air_year ASC NULLS LAST, cw.work_aks_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![char_aks_id], |r| {
+                let w_aliases: String = r.get(4)?;
+                let mt_json: String = r.get(7)?;
+                let m_ids_json: String = r.get(9)?;
+                let is_def: i64 = r.get(11)?;
+                Ok(CharacterWorkAppearance {
+                    work: WorkSummary {
+                        id: r.get(0)?,
+                        names: LocalizedNames {
+                            original: r.get(1)?,
+                            zh: r.get(2)?,
+                            en: r.get(3)?,
+                            aliases: serde_json::from_str(&w_aliases).unwrap_or_default(),
+                        },
+                        first_air_year: r.get(5)?,
+                        images: None,
+                    },
+                    highest_role: r.get(6)?,
+                    media_types: serde_json::from_str(&mt_json).unwrap_or_default(),
+                    anime_member_count: r.get(8)?,
+                    matched_subject_ids: serde_json::from_str(&m_ids_json).unwrap_or_default(),
+                    voice_actors: Vec::new(),
+                    prominence_score: r.get(10)?,
+                    is_primary_work: is_def != 0,
+                    related_works: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let filtered: Vec<_> = rows
+            .into_iter()
+            .filter(|item| {
+                let mt_ok = media_types.is_empty()
+                    || item
+                        .media_types
+                        .iter()
+                        .any(|mt| media_types.iter().any(|req| req.eq_ignore_ascii_case(mt)));
+                let role_ok = roles.is_empty()
+                    || roles
+                        .iter()
+                        .any(|req| req.eq_ignore_ascii_case(&item.highest_role));
+                mt_ok && role_ok
+            })
+            .collect();
+        let total = filtered.len() as i64;
+        let mut page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+
+        let mut rel_stmt = conn.prepare(
+            "SELECT relation_code, related_work_aks_id
+             FROM archive_work_relations
+             WHERE work_aks_id = ?1
+             ORDER BY relation_code ASC, related_work_aks_id ASC
+             LIMIT 10",
+        )?;
+        let mut va_stmt = if self.person_characters_available {
+            Some(conn.prepare(
+                "SELECT DISTINCT p.aks_id, p.bgm_id, p.kind, p.name, p.name_cn, p.aliases_json, p.careers_json
+                 FROM person_characters pc
+                 JOIN archive_work_members wm ON wm.subject_bgm_id = pc.subject_bgm_id
+                 JOIN persons p ON p.bgm_id = pc.person_bgm_id
+                 WHERE pc.character_bgm_id = ?1 AND wm.work_aks_id = ?2
+                 LIMIT 5",
+            )?)
+        } else {
+            None
+        };
+
+        for item in &mut page {
+            item.related_works = rel_stmt
+                .query_map(params![item.work.id], |r| {
+                    Ok(WorkRelationSummary {
+                        relation_code: r.get(0)?,
+                        work_id: r.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            if let Some(stmt) = va_stmt.as_mut() {
+                item.voice_actors = stmt
+                    .query_map(params![char_bgm_id, item.work.id], |r| {
+                        let p_bgm: i64 = r.get(1)?;
+                        let p_aliases: String = r.get(5)?;
+                        let p_careers: String = r.get(6)?;
+                        Ok(PersonSummary {
+                            id: r.get(0)?,
+                            kind: r.get(2)?,
+                            names: LocalizedNames {
+                                original: r.get(3)?,
+                                zh: r.get(4)?,
+                                en: None,
+                                aliases: serde_json::from_str(&p_aliases).unwrap_or_default(),
+                            },
+                            careers: serde_json::from_str(&p_careers).unwrap_or_default(),
+                            images: None,
+                            external_refs: vec![bgm_ref("person", p_bgm, "ARCHIVE_SNAPSHOT")],
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+        }
+
+        Ok((page, total))
+    }
+
+    pub fn get_person_work_credits(
+        &self,
+        person_bgm_id: i64,
+        roles: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<PersonWorkCredit>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT wm.work_aks_id, w.name, w.name_cn, w.name_en, w.aliases_json, w.first_air_year,
+                    sp.position_code, s.aks_id
+             FROM subject_persons sp
+             JOIN archive_work_members wm ON wm.subject_bgm_id = sp.subject_bgm_id
+             JOIN archive_works w ON w.aks_work_id = wm.work_aks_id
+             JOIN subjects s ON s.bgm_id = sp.subject_bgm_id
+             WHERE sp.person_bgm_id = ?1
+             ORDER BY w.first_air_year DESC NULLS LAST, wm.work_aks_id ASC, sp.position_code ASC",
+        )?;
+
+        let mut grouped: Vec<PersonWorkCredit> = Vec::new();
+        let mut index_by_work: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut rows = stmt.query(params![person_bgm_id])?;
+        while let Some(r) = rows.next()? {
+            let work_id: String = r.get(0)?;
+            let pos_code: i64 = r.get(6)?;
+            let (role_code, role_label) = decode_staff_position(pos_code);
+            if !roles.is_empty() && !roles.iter().any(|req| req.eq_ignore_ascii_case(&role_code)) {
+                continue;
+            }
+            let subj_id: String = r.get(7)?;
+            if let Some(&idx) = index_by_work.get(&work_id) {
+                let entry = &mut grouped[idx];
+                if !entry.role_codes.contains(&role_code) {
+                    entry.role_codes.push(role_code);
+                    entry.role_labels.push(role_label);
+                }
+                if !entry.matched_subject_ids.contains(&subj_id) {
+                    entry.matched_subject_ids.push(subj_id);
+                }
+            } else {
+                let aliases_json: String = r.get(4)?;
+                let idx = grouped.len();
+                index_by_work.insert(work_id.clone(), idx);
+                grouped.push(PersonWorkCredit {
+                    work: WorkSummary {
+                        id: work_id,
+                        names: LocalizedNames {
+                            original: r.get(1)?,
+                            zh: r.get(2)?,
+                            en: r.get(3)?,
+                            aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                        },
+                        first_air_year: r.get(5)?,
+                        images: None,
+                    },
+                    role_codes: vec![role_code],
+                    role_labels: vec![role_label],
+                    matched_subject_ids: vec![subj_id],
+                });
+            }
+        }
+        let total = grouped.len() as i64;
+        let items = grouped.into_iter().skip(offset).take(limit).collect();
         Ok((items, total))
     }
 

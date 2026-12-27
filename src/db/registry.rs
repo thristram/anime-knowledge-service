@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS ingest_history (
     counts_json TEXT,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS character_work_pins (
+    character_aks_id TEXT PRIMARY KEY,
+    work_aks_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone)]
@@ -117,6 +124,14 @@ pub trait RegistryStore: Send + Sync {
     async fn get_work(&self, work_id: &str) -> Result<Option<Work>>;
     async fn get_work_id_for_subject(&self, subject_id: &str) -> Result<Option<String>>;
     async fn save_work(&self, work: &Work) -> Result<()>;
+
+    async fn get_character_work_pin(&self, character_id: &str) -> Result<Option<(String, String)>>;
+    async fn upsert_character_work_pin(
+        &self,
+        character_id: &str,
+        work_id: &str,
+        status: &str,
+    ) -> Result<()>;
 
     async fn get_live_subject(&self, aks_id: &str) -> Result<Option<CachedEntry<Subject>>>;
     async fn put_live_subject(&self, subject: &Subject, ttl_secs: i64) -> Result<()>;
@@ -556,5 +571,36 @@ impl RegistryStore for SqliteRegistryStore {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    async fn get_character_work_pin(&self, character_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT work_aks_id, status FROM character_work_pins WHERE character_aks_id = ?1",
+                params![character_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    async fn upsert_character_work_pin(
+        &self,
+        character_id: &str,
+        work_id: &str,
+        status: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(character_aks_id) DO UPDATE SET
+                work_aks_id = excluded.work_aks_id,
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![character_id, work_id, status, now],
+        )?;
+        Ok(())
     }
 }

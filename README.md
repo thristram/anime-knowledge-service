@@ -94,8 +94,10 @@ curl -fsS http://127.0.0.1:4320/ready
 | [Architecture](docs/architecture.md) | Dual SQLite design, retention rules, precedence, and degradation |
 | [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 9 MCP tools |
 | [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
+| [Backlog](docs/backlog.md) | Future milestones (Postgres RegistryStore, Work attribution, M4) |
 | [Cloudflare R2 Setup](docs/r2-setup.md) | Bucket, scoped token, GitHub secrets, verification, and rollback |
 | [Setup & Automation](docs/setup-and-automation.md) | GitHub Actions weekly sync, GHCR Docker builds, NAS & cloud deploy |
 | [ADR 0001](docs/adr/0001-standalone-rust-zero-llm.md) | Standalone Rust service with zero LLM dependency |
 | [ADR 0002](docs/adr/0002-dual-sqlite-and-r2-snapshots.md) | Dual SQLite + Cloudflare R2 snapshot distribution |
 | [ADR 0003](docs/adr/0003-opaque-deterministic-identity.md) | Opaque deterministic AKS IDs & legacy Host ID translation |
+| [ADR 0004](docs/adr/0004-offline-work-materialization-and-character-attribution.md) | Offline Work materialization & Character→Work attribution |

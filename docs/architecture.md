@@ -37,12 +37,12 @@ src/
 
 Separating immutable catalog data from mutable operational state gives us atomic zero-downtime weekly refreshes and keeps cloud database costs near zero.
 
-### 1. `archive.db` (Read-Only Snapshot)
-Built offline (locally or in GitHub Actions), compressed with `zstd`, and atomically swapped via `active.json`.
+### 1. `archive.db` (Read-Only Snapshot, Schema v2)
+Built offline (locally or weekly in GitHub Actions), compressed with `zstd`, and atomically swapped via `active.json`.
 
 | Table | Purpose |
 | --- | --- |
-| `meta` | `schema_version`, `version`, `built_at`, `person_characters_available` |
+| `meta` | `schema_version` (`2`), `version`, `built_at`, `person_characters_available` |
 | `subjects` | All 5 media types (normalized metadata, top 20 tags, summary ≤ 2000 chars; no raw `infobox`) |
 | `episodes` | 100% of `ANIME` & `REAL` episodes (`MUSIC` tracks skipped) |
 | `persons` | Individuals, companies, and groups |
@@ -52,8 +52,11 @@ Built offline (locally or in GitHub Actions), compressed with `zstd`, and atomic
 | `subject_characters` | Subject↔Character edges with reverse index |
 | `person_characters` | Optional VA→Character→Subject edges (when present in archive) |
 | `community_mappings` | `Fribb/anime-lists` BGM↔MAL/AniList/AniDB/TMDB mappings |
+| `archive_works` / `archive_work_members` | Offline-materialized default Anime Works (bounded strong-relation components, deterministic `aks_work_*`) |
+| `archive_work_relations` | Cross-Work edges (`SPINOFF`, `SAME_SETTING`, etc.) preserved without merging |
+| `archive_character_works` | Precomputed Character→Work prominence (`highest_role`, `anime_member_count`, `prominence_score`, `is_default_primary`) |
 | `name_lookup` | B-tree index on normalized titles/aliases (serves 1–2 char queries & boosts exact hits) |
-| `subjects_fts` / `persons_fts` / `characters_fts` | SQLite FTS5 `trigram` virtual tables for ≥ 3 char substring search |
+| `subjects_fts` / `persons_fts` / `characters_fts` / `works_fts` | SQLite FTS5 `trigram` virtual tables for ≥ 3 char substring search |
 
 ### 2. `registry.db` (Read-Write WAL via `RegistryStore` trait)
 Only stores small mutable deltas so the entire dynamic store stays well under free-tier Postgres limits (1 GB) when swapped to Neon in production.
@@ -62,7 +65,8 @@ Only stores small mutable deltas so the entire dynamic store stays well under fr
 | --- | --- |
 | `external_refs` | Cross-source mappings (`MANUAL_PINNED`, `REJECTED`, `AUTO_VERIFIED`, `CANDIDATE`) |
 | `entity_redirects` | Merged `old_aks_id -> new_aks_id` pointers (followed up to 8 hops) |
-| `works` / `work_members` | Confirmed Work groupings (separate from archive snapshots) |
+| `works` / `work_members` | Manual `MANUAL_PINNED` Work overrides (take precedence over `archive_works`) |
+| `character_work_pins` | Manual `primaryWork` pins for characters (never hide objective appearances) |
 | `live_subjects` / `live_episodes` | TTL-cached Bangumi live proxy responses & cover images |
 | `negative_cache` | TTL cache preventing repeated upstream hits on 404/unavailable items |
 | `ingest_history` | Audit trail of local, `local+r2`, and `r2` activations and failures |

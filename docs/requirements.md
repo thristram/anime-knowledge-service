@@ -43,9 +43,11 @@
 - Never expose write/admin endpoints, external API keys, or raw filesystem paths through MCP.
 - Always include `knowledgeVersion` and explicit `personCharactersAvailable` capability flags.
 
-### FR-8 — Conservative Work Proposal
-- `POST /v1/works/propose` traverses strong anime-only relations (`PREQUEL`, `SEQUEL`, `SUMMARY`, `FULL_STORY`, `SIDE_STORY`, `MAIN_STORY`, `ALTERNATIVE_VERSION`) up to `maxDepth <= 2` (capped at 30 members).
-- Exclude non-anime media types, `ADAPTATION`, `SAME_SETTING`, and unrelated entries; always mark `reviewRequired: true`.
+### FR-8 — Offline Work Materialization & Attribution
+- During snapshot build (`ARCHIVE_SCHEMA_VERSION = 2`), materialize default Anime `Work` groupings (`archive_works`, `archive_work_members`, `works_fts`) via bounded (≤ 50 members) strong-relation connected components (`PREQUEL`, `SEQUEL`, `SUMMARY`, `FULL_STORY`, `SIDE_STORY`, `MAIN_STORY`, `ALTERNATIVE_VERSION`), excluding non-anime media, `ADAPTATION`, `SAME_SETTING`, and `SPINOFF`.
+- Persist cross-Work edges in `archive_work_relations` and precompute Character→Work prominence (`archive_character_works`: `highest_role`, `anime_member_count`, `matched_subject_ids`, `prominence_score`, `is_default_primary`).
+- Allow manual overrides in `registry.db` (`PUT /v1/works/{workId}` and `PUT /v1/characters/{characterId}/primary-work`) that survive snapshot rebuilds without hiding objective appearances.
+- Retain `POST /v1/works/propose` for on-demand proposal inspection (always `reviewRequired: true`).
 
 ## Non-Functional Requirements
 

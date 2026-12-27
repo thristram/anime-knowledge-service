@@ -348,8 +348,47 @@ pub struct Person {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<Page<CreditEdge>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_credits: Option<Page<PersonWorkCredit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub voiced_characters: Option<Page<VoicedCharacterEdge>>,
     pub capabilities: PersonCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRelationSummary {
+    pub relation_code: String,
+    pub work_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonWorkCredit {
+    pub work: WorkSummary,
+    #[serde(default)]
+    pub role_codes: Vec<String>,
+    #[serde(default)]
+    pub role_labels: Vec<String>,
+    #[serde(default)]
+    pub matched_subject_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterWorkAppearance {
+    pub work: WorkSummary,
+    pub highest_role: String,
+    #[serde(default)]
+    pub media_types: Vec<String>,
+    pub anime_member_count: i64,
+    #[serde(default)]
+    pub matched_subject_ids: Vec<String>,
+    #[serde(default)]
+    pub voice_actors: Vec<PersonSummary>,
+    pub prominence_score: f64,
+    pub is_primary_work: bool,
+    #[serde(default)]
+    pub related_works: Vec<WorkRelationSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -378,7 +417,13 @@ pub struct Character {
     #[serde(default)]
     pub external_refs: Vec<ExternalRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_work: Option<WorkSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_work_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub appearances: Option<Page<CharacterAppearanceEdge>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_appearances: Option<Page<CharacterWorkAppearance>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -532,6 +577,36 @@ pub struct SyncSubjectRequest {
 pub struct SyncSubjectResponse {
     pub subject: Subject,
     pub updated_providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub names: Option<LocalizedNames>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_air_year: Option<i64>,
+    pub member_subject_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_root_subject_id: Option<String>,
+    pub status: MappingStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PinCharacterPrimaryWorkRequest {
+    pub work_id: String,
+    pub status: MappingStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PinCharacterPrimaryWorkResponse {
+    pub character_id: String,
+    pub primary_work: Option<WorkSummary>,
+    pub primary_work_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

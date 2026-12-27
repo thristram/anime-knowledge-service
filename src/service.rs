@@ -12,11 +12,13 @@ use crate::identity::{
 use crate::models::{
     build_external_url, BatchSubjectsRequest, BatchSubjectsResponse, Capabilities, Character,
     EntityCounts, Episode, EpisodesResponse, ExternalRef, Freshness, IngestStatusResponse,
-    MappingStatus, Page, Person, PersonCapabilities, ProposeWorksRequest, ProposeWorksResponse,
-    ReadyResponse, ResolveExternalRequest, ResolveExternalResponse, ResolvedExternalItem,
-    ResponseMeta, SearchHit, SearchRequest, SearchResponse, StatusResponse, Subject,
-    SubjectSummary, SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest,
-    UpsertMappingResponse, Work, WorkProposal, WorkProposalMember, WorkSummary,
+    LocalizedNames, MappingStatus, Page, Person, PersonCapabilities,
+    PinCharacterPrimaryWorkRequest, PinCharacterPrimaryWorkResponse, ProposeWorksRequest,
+    ProposeWorksResponse, ReadyResponse, ResolveExternalRequest, ResolveExternalResponse,
+    ResolvedExternalItem, ResponseMeta, SearchHit, SearchRequest, SearchResponse, StatusResponse,
+    Subject, SubjectSummary, SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest,
+    UpsertMappingResponse, UpsertWorkRequest, Work, WorkMember, WorkProposal, WorkProposalMember,
+    WorkSummary,
 };
 use crate::providers::bangumi::BangumiLiveClient;
 use crate::providers::mal::JikanLiveClient;
@@ -86,7 +88,7 @@ impl AksService {
             Some(arc) => (
                 Some(arc.version.clone()),
                 EntityCounts {
-                    works: 0,
+                    works: arc.counts.works,
                     subjects: arc.counts.subjects,
                     episodes: arc.counts.episodes,
                     persons: arc.counts.persons,
@@ -225,11 +227,15 @@ impl AksService {
                             {
                                 summary.images = cached.value.images;
                             }
-                            summary.work_id = self
+                            summary.work_id = match self
                                 .registry
                                 .get_work_id_for_subject(&m.aks_id)
                                 .await
-                                .unwrap_or(None);
+                                .unwrap_or(None)
+                            {
+                                Some(wid) => Some(wid),
+                                None => arc.get_work_id_for_subject(&m.aks_id).unwrap_or(None),
+                            };
                             results.push(SearchHit {
                                 entity_type: "SUBJECT".to_string(),
                                 id: m.aks_id,
@@ -267,6 +273,30 @@ impl AksService {
                                 person: None,
                                 character: Some(ch),
                                 work: None,
+                            });
+                        }
+                    }
+                    "WORK" => {
+                        let work_summary =
+                            match self.registry.get_work(&m.aks_id).await.ok().flatten() {
+                                Some(w) => Some(WorkSummary {
+                                    id: w.id,
+                                    names: w.names,
+                                    first_air_year: w.first_air_year,
+                                    images: w.images,
+                                }),
+                                None => arc.get_work_summary_by_aks_id(&m.aks_id)?,
+                            };
+                        if let Some(ws) = work_summary {
+                            results.push(SearchHit {
+                                entity_type: "WORK".to_string(),
+                                id: m.aks_id,
+                                score: m.score,
+                                source: "local".to_string(),
+                                subject: None,
+                                person: None,
+                                character: None,
+                                work: Some(ws),
                             });
                         }
                     }
@@ -377,11 +407,17 @@ impl AksService {
                     .unwrap_or_default();
                 let s = Subject {
                     id: raw.aks_id.clone(),
-                    work_id: self
+                    work_id: match self
                         .registry
                         .get_work_id_for_subject(&raw.aks_id)
                         .await
-                        .unwrap_or(None),
+                        .unwrap_or(None)
+                    {
+                        Some(wid) => Some(wid),
+                        None => archive
+                            .as_ref()
+                            .and_then(|a| a.get_work_id_for_subject(&raw.aks_id).ok().flatten()),
+                    },
                     media_type: raw.media_type,
                     format: raw.format,
                     names: raw.names,
@@ -504,6 +540,8 @@ impl AksService {
                         first_air_year: w.first_air_year,
                         images: w.images,
                     });
+                } else if let Some(arc) = &archive {
+                    subject.work = arc.get_work_summary_by_aks_id(work_id).ok().flatten();
                 }
             }
         }
@@ -661,12 +699,15 @@ impl AksService {
 
     pub async fn get_work(&self, work_id: &str) -> AksResult<(ResponseMeta, Work)> {
         let (canonical, redirected_from) = self.resolve_canonical_id(work_id).await;
-        let work = self
-            .registry
-            .get_work(&canonical)
-            .await?
-            .ok_or_else(|| AksError::NotFound(format!("Work '{work_id}' not found")))?;
-        let version = self.snapshots.active_version().await;
+        let archive = self.snapshots.current().await;
+        let work = match self.registry.get_work(&canonical).await? {
+            Some(w) => w,
+            None => archive
+                .as_ref()
+                .and_then(|a| a.get_work_by_aks_id(&canonical).ok().flatten())
+                .ok_or_else(|| AksError::NotFound(format!("Work '{work_id}' not found")))?,
+        };
+        let version = archive.map(|a| a.version.clone());
         Ok((
             self.meta(version, Freshness::Snapshot, redirected_from, Vec::new()),
             work,
@@ -712,6 +753,23 @@ impl AksService {
             None
         };
 
+        let work_credits = if want("workCredits") {
+            let (items, total) = archive.get_person_work_credits(bgm_id, roles, lim, offset)?;
+            let next_cursor = if (offset + items.len()) < total as usize {
+                Some((offset + items.len()).to_string())
+            } else {
+                None
+            };
+            Some(Page {
+                items,
+                total,
+                limit: lim,
+                next_cursor,
+            })
+        } else {
+            None
+        };
+
         let voiced_characters = if want("voicedCharacters") {
             let (items, total) =
                 archive.get_person_voiced_characters(bgm_id, media_types, lim, offset)?;
@@ -739,6 +797,7 @@ impl AksService {
             images: summary.images,
             external_refs: summary.external_refs,
             credits,
+            work_credits,
             voiced_characters,
             capabilities: PersonCapabilities {
                 person_characters_available: archive.person_characters_available,
@@ -760,6 +819,7 @@ impl AksService {
         char_id: &str,
         includes: &[String],
         media_types: &[String],
+        roles: &[String],
         limit: usize,
         cursor: Option<&str>,
     ) -> AksResult<(ResponseMeta, Character)> {
@@ -773,6 +833,34 @@ impl AksService {
             .ok_or_else(|| AksError::NotFound(format!("Character '{char_id}' not found")))?;
         let offset = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
         let lim = limit.clamp(1, 50);
+
+        // Resolve primary work: MANUAL_PINNED in registry > precomputed default in archive.
+        let pin = self
+            .registry
+            .get_character_work_pin(&summary.id)
+            .await
+            .ok()
+            .flatten();
+        let (primary_work, primary_work_source, pinned_work_id) = match pin {
+            Some((wid, status)) if status == "MANUAL_PINNED" => {
+                let ws = match self.registry.get_work(&wid).await.ok().flatten() {
+                    Some(w) => Some(WorkSummary {
+                        id: w.id,
+                        names: w.names,
+                        first_air_year: w.first_air_year,
+                        images: w.images,
+                    }),
+                    None => archive.get_work_summary_by_aks_id(&wid)?,
+                };
+                (ws, Some("MANUAL_PINNED".to_string()), Some(wid))
+            }
+            _ => {
+                let ws = archive.get_character_default_primary_work(&summary.id)?;
+                let src = ws.as_ref().map(|_| "COMPUTED".to_string());
+                (ws, src, None)
+            }
+        };
+
         let appearances = if includes
             .iter()
             .any(|s| s.eq_ignore_ascii_case("appearances"))
@@ -793,6 +881,39 @@ impl AksService {
         } else {
             None
         };
+
+        let work_appearances = if includes
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("workAppearances"))
+        {
+            let (mut items, total) = archive.get_character_work_appearances(
+                &summary.id,
+                bgm_id,
+                media_types,
+                roles,
+                lim,
+                offset,
+            )?;
+            if let Some(ref pwid) = pinned_work_id {
+                for item in &mut items {
+                    item.is_primary_work = item.work.id == *pwid;
+                }
+            }
+            let next_cursor = if (offset + items.len()) < total as usize {
+                Some((offset + items.len()).to_string())
+            } else {
+                None
+            };
+            Some(Page {
+                items,
+                total,
+                limit: lim,
+                next_cursor,
+            })
+        } else {
+            None
+        };
+
         let character = Character {
             id: summary.id,
             names: summary.names,
@@ -800,7 +921,10 @@ impl AksService {
             summary: raw_summary,
             images: summary.images,
             external_refs: summary.external_refs,
+            primary_work,
+            primary_work_source,
             appearances,
+            work_appearances,
         };
         Ok((
             self.meta(
@@ -1362,6 +1486,140 @@ impl AksService {
                 Vec::new(),
             ),
             ProposeWorksResponse { proposals },
+        ))
+    }
+
+    pub async fn upsert_work(
+        &self,
+        work_id: &str,
+        req: &UpsertWorkRequest,
+    ) -> AksResult<(ResponseMeta, Work)> {
+        if req.member_subject_ids.is_empty() {
+            return Err(AksError::BadRequest(
+                "memberSubjectIds must not be empty".to_string(),
+            ));
+        }
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+
+        let root_id = req
+            .canonical_root_subject_id
+            .as_deref()
+            .unwrap_or(&req.member_subject_ids[0]);
+        let mut members = Vec::with_capacity(req.member_subject_ids.len());
+        let mut fallback_names: Option<LocalizedNames> = None;
+        let mut fallback_summary: Option<String> = None;
+        let mut first_air_year: Option<i64> = req.first_air_year;
+
+        for sid in &req.member_subject_ids {
+            let raw = archive
+                .get_subject_by_aks_id(sid)?
+                .ok_or_else(|| AksError::NotFound(format!("Subject '{sid}' not found")))?;
+            if sid == root_id || fallback_names.is_none() {
+                fallback_names = Some(raw.names.clone());
+                fallback_summary = raw.summary.clone();
+            }
+            if first_air_year.is_none() {
+                if let Some(y) = raw
+                    .air_date
+                    .as_deref()
+                    .and_then(|d| d.get(0..4))
+                    .and_then(|y| y.parse::<i64>().ok())
+                {
+                    first_air_year = Some(y);
+                }
+            }
+            let rel = if sid == root_id {
+                "MAIN"
+            } else if raw.format == "MOVIE" {
+                "MOVIE"
+            } else if raw.format == "OVA" {
+                "OVA"
+            } else {
+                "SEQUEL"
+            };
+            members.push(WorkMember {
+                subject_id: raw.aks_id,
+                media_type: raw.media_type,
+                format: raw.format,
+                names: raw.names,
+                air_date: raw.air_date,
+                relation_to_work: rel.to_string(),
+            });
+        }
+
+        let work = Work {
+            id: work_id.to_string(),
+            names: req
+                .names
+                .clone()
+                .unwrap_or_else(|| fallback_names.unwrap_or_default()),
+            summary: req.summary.clone().or(fallback_summary),
+            first_air_year,
+            images: None,
+            members,
+        };
+        self.registry.save_work(&work).await?;
+
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            work,
+        ))
+    }
+
+    pub async fn pin_character_primary_work(
+        &self,
+        char_id: &str,
+        req: &PinCharacterPrimaryWorkRequest,
+    ) -> AksResult<(ResponseMeta, PinCharacterPrimaryWorkResponse)> {
+        let archive = self
+            .snapshots
+            .current()
+            .await
+            .ok_or_else(|| AksError::Unavailable("No active archive snapshot".to_string()))?;
+        let (summary, _, _) = archive
+            .get_character_by_aks_id(char_id)?
+            .ok_or_else(|| AksError::NotFound(format!("Character '{char_id}' not found")))?;
+
+        let status_str = req.status.as_str();
+        self.registry
+            .upsert_character_work_pin(&summary.id, &req.work_id, status_str)
+            .await?;
+
+        let primary_work = if req.status == MappingStatus::ManualPinned {
+            match self.registry.get_work(&req.work_id).await.ok().flatten() {
+                Some(w) => Some(WorkSummary {
+                    id: w.id,
+                    names: w.names,
+                    first_air_year: w.first_air_year,
+                    images: w.images,
+                }),
+                None => archive.get_work_summary_by_aks_id(&req.work_id)?,
+            }
+        } else {
+            archive.get_character_default_primary_work(&summary.id)?
+        };
+
+        Ok((
+            self.meta(
+                Some(archive.version.clone()),
+                Freshness::Snapshot,
+                None,
+                Vec::new(),
+            ),
+            PinCharacterPrimaryWorkResponse {
+                character_id: summary.id,
+                primary_work,
+                primary_work_source: status_str.to_string(),
+            },
         ))
     }
 }

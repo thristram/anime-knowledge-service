@@ -40,8 +40,10 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 - **`ImageSet`**: `{ small?, medium?, large? }`
 - **`Subject`**: `{ id, workId, mediaType, format, names, airDate, totalEpisodes, duration, score, rank, nsfw, summary, tags[], images, officialWebsite, externalRefs[], episodes?, relations?, staff?, characters?, work? }`
 - **`Episode`**: `{ id, subjectId, episodeType, sort, epNumber, names, airDate, durationSec, description, externalRefs[] }`
-- **`Person`**: `{ id, kind, names, careers[], summary, images, externalRefs[], credits?: Page<CreditEdge>, voicedCharacters?: Page<VoicedCharacterEdge>, capabilities: { personCharactersAvailable } }`
-- **`Character`**: `{ id, names, gender, summary, images, externalRefs[], appearances?: Page<CharacterAppearanceEdge> }`
+- **`Person`**: `{ id, kind, names, careers[], summary, images, externalRefs[], credits?: Page<CreditEdge>, workCredits?: Page<PersonWorkCredit>, voicedCharacters?: Page<VoicedCharacterEdge>, capabilities: { personCharactersAvailable } }`
+- **`Character`**: `{ id, names, gender, summary, images, externalRefs[], primaryWork?, primaryWorkSource? ("COMPUTED" | "MANUAL_PINNED"), appearances?: Page<CharacterAppearanceEdge>, workAppearances?: Page<CharacterWorkAppearance> }`
+- **`CharacterWorkAppearance`**: `{ work: WorkSummary, highestRole, mediaTypes[], animeMemberCount, matchedSubjectIds[], voiceActors[], prominenceScore, isPrimaryWork, relatedWorks: [{ relationCode, workId }] }`
+- **`PersonWorkCredit`**: `{ work: WorkSummary, roleCodes[], roleLabels[], matchedSubjectIds[] }`
 - **`Work`**: `{ id, names, summary, firstAirYear, images, members[] }`
 
 ## REST Endpoints
@@ -61,14 +63,16 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 | Method & Path | Input | Output (`data`) |
 | --- | --- | --- |
 | `POST /v1/search` | `{ query, entityTypes?: ["SUBJECT"\|"PERSON"\|"CHARACTER"\|"WORK"], mediaTypes?: ["ANIME"\|"GAME"\|"BOOK"\|"MUSIC"\|"REAL"], fallback?: "local"\|"live", limit?: 1..50 }` | `{ results: [{ entityType, id, score, source, subject?, person?, character?, work? }] }` |
-| `GET /v1/works/{workId}` | Path `workId` | `Work` |
+| `GET /v1/works/{workId}` | Path `workId` | `Work` (checks `registry` manual override first, then precomputed `archive_works`) |
+| `PUT /v1/works/{workId}` | `{ names?, summary?, firstAirYear?, memberSubjectIds[], canonicalRootSubjectId?, status }` | `Work` (`MANUAL_PINNED` override saved in `registry`) |
 | `POST /v1/works/propose` | `{ subjectIds: string[] (<=20), maxDepth?: 1..2 }` | `{ proposals: [{ provisionalKey, members[], conflicts[], reviewRequired }] }` |
-| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work` or `*`), `refresh?` (`auto`\|`live`\|`none`) | `Subject` |
+| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work` or `*`), `refresh?` (`auto`\|`live`\|`none`) | `Subject` (now populates `workId` and `work` from materialized Works) |
 | `POST /v1/subjects/batch` | `{ ids: string[] (<=200), include?: string[], refresh?: "auto"\|"live"\|"none" }` | `{ items: Record<aksId, Subject>, missing: string[], redirects: Record<oldId, newId> }` |
 | `GET /v1/subjects/{subjectId}/episodes` | Query `types?` (`MAIN,SP,OP,ED,PV,MAD,OTHER`), `refresh?` (`auto`\|`live`\|`none`) | `{ subjectId, total, episodes: Episode[] }` |
 | `GET /v1/episodes/{episodeId}` | Path `episodeId` | `Episode` |
-| `GET /v1/people/{personId}` | Query `include?` (`credits,voicedCharacters`), `mediaTypes?`, `roles?`, `limit?` (1..50), `cursor?` | `Person` |
-| `GET /v1/characters/{characterId}` | Query `include?` (`appearances`), `mediaTypes?`, `limit?` (1..50), `cursor?` | `Character` |
+| `GET /v1/people/{personId}` | Query `include?` (`credits,workCredits,voicedCharacters`), `mediaTypes?`, `roles?`, `limit?` (1..50), `cursor?` | `Person` |
+| `GET /v1/characters/{characterId}` | Query `include?` (`appearances,workAppearances`), `mediaTypes?`, `roles?`, `limit?` (1..50), `cursor?` | `Character` (always includes `primaryWork` & `primaryWorkSource`) |
+| `PUT /v1/characters/{characterId}/primary-work` | `{ workId, status: "MANUAL_PINNED" \| "REJECTED" }` | `{ characterId, primaryWork, primaryWorkSource }` |
 
 ### Cross-Source ID Resolution & Mapping Calibration
 
@@ -90,8 +94,8 @@ Available via stdio (`aks mcp`, JSON-RPC 2.0 newline-delimited) and HTTP (`POST 
 | `aks_get_work` | `workId` | — | `{ knowledgeVersion, work }` |
 | `aks_get_subject` | `subjectId` | `include` (`episodes,relations,staff,characters,work`) | `{ knowledgeVersion, subject }` |
 | `aks_get_episodes` | `subjectId` | `types`, `limit` (1..100), `offset` | `{ knowledgeVersion, subjectId, total, episodes }` |
-| `aks_get_person` | `personId` | `mediaTypes`, `roles`, `includeVoicedCharacters`, `limit` (1..50), `cursor` | `{ knowledgeVersion, person }` |
-| `aks_get_character` | `characterId` | `mediaTypes`, `limit` (1..50) | `{ knowledgeVersion, character }` |
+| `aks_get_person` | `personId` | `mediaTypes`, `roles`, `includeVoicedCharacters`, `groupByWork`, `limit` (1..50), `cursor` | `{ knowledgeVersion, person }` |
+| `aks_get_character` | `characterId` | `mediaTypes`, `roles`, `groupByWork` (default `true`), `limit` (1..50) | `{ knowledgeVersion, character }` |
 | `aks_resolve_external_id` | `provider`, `externalId` | `entityType`, `allowLiveFallback` | `{ knowledgeVersion, found, aksId?, entityType?, matchStatus?, summary? }` |
 | `aks_propose_work` | `subjectIds` | `maxDepth` (1..2) | `{ knowledgeVersion, proposals }` |
 | `aks_get_status` | — | — | `StatusResponse` |

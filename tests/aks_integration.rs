@@ -670,3 +670,341 @@ async fn full_m1_m2_end_to_end() {
     assert_eq!(structured["found"], true);
     assert_eq!(structured["aksId"], aks_subject_id_from_bgm(294993));
 }
+
+#[tokio::test]
+async fn bl2_work_materialization_and_character_attribution() {
+    use anime_knowledge_service::identity::aks_work_id;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("railgun-archive");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Railgun S1/S/T/OVA (strong relations), Index S1/S2 (SPINOFF from Railgun),
+    // Accelerator (CAMEO), Railgun Manga (ADAPTATION, excluded).
+    let subjects = [
+        json!({"id": 2585, "type": 2, "platform": 1, "name": "とある科学の超電磁砲", "name_cn": "某科学的超电磁炮", "date": "2009-10-03", "eps": 24, "infobox": "|英文名= A Certain Scientific Railgun"}),
+        json!({"id": 51928, "type": 2, "platform": 1, "name": "とある科学の超電磁砲S", "name_cn": "某科学的超电磁炮S", "date": "2013-04-12", "eps": 24}),
+        json!({"id": 262940, "type": 2, "platform": 1, "name": "とある科学の超電磁砲T", "name_cn": "某科学的超电磁炮T", "date": "2020-01-10", "eps": 25}),
+        json!({"id": 9956, "type": 2, "platform": 2, "name": "とある科学の超電磁砲 OVA", "name_cn": "某科学的超电磁炮 OVA", "date": "2010-10-29", "eps": 1}),
+        json!({"id": 1014, "type": 2, "platform": 1, "name": "とある魔術の禁書目録", "name_cn": "魔法禁书目录", "date": "2008-10-05", "eps": 24}),
+        json!({"id": 7843, "type": 2, "platform": 1, "name": "とある魔術の禁書目録II", "name_cn": "魔法禁书目录 第二季", "date": "2010-10-08", "eps": 24}),
+        json!({"id": 262939, "type": 2, "platform": 1, "name": "とある科学の一方通行", "name_cn": "某科学的一方通行", "date": "2019-07-12", "eps": 12}),
+        json!({"id": 70001, "type": 1, "platform": 1001, "name": "とある科学の超電磁砲 漫画", "name_cn": "某科学的超电磁炮 漫画", "date": "2007-02-27"}),
+    ];
+    fs::write(
+        dir.join("subject.jsonlines"),
+        subjects
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let relations = [
+        // Railgun internal strong links
+        json!({"subject_id": 2585, "related_subject_id": 51928, "relation_type": 3}), // SEQUEL
+        json!({"subject_id": 51928, "related_subject_id": 2585, "relation_type": 2}), // PREQUEL
+        json!({"subject_id": 51928, "related_subject_id": 262940, "relation_type": 3}), // SEQUEL
+        json!({"subject_id": 2585, "related_subject_id": 9956, "relation_type": 6}),  // SIDE_STORY
+        // Index internal strong link
+        json!({"subject_id": 1014, "related_subject_id": 7843, "relation_type": 3}), // SEQUEL
+        // Cross-work SPINOFF (MUST NOT merge)
+        json!({"subject_id": 2585, "related_subject_id": 1014, "relation_type": 11}), // SPINOFF
+        json!({"subject_id": 1014, "related_subject_id": 2585, "relation_type": 11}), // SPINOFF
+        // Accelerator SPINOFF
+        json!({"subject_id": 1014, "related_subject_id": 262939, "relation_type": 11}),
+        // Manga ADAPTATION (excluded)
+        json!({"subject_id": 2585, "related_subject_id": 70001, "relation_type": 1}),
+    ];
+    fs::write(
+        dir.join("subject-relations.jsonlines"),
+        relations
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let characters = [
+        json!({"id": 3575, "role": 1, "name": "御坂美琴", "infobox": "|中文名= 御坂美琴\n|别名={\n[炮姐]\n}"}),
+    ];
+    fs::write(
+        dir.join("character.jsonlines"),
+        characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let persons = [
+        json!({"id": 4670, "type": 1, "name": "佐藤利奈", "career": ["seiyu"]}),
+        json!({"id": 390, "type": 2, "name": "J.C.STAFF", "career": ["producer"]}),
+    ];
+    fs::write(
+        dir.join("person.jsonlines"),
+        persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_persons = [
+        json!({"subject_id": 2585, "person_id": 390, "position": 22}),
+        json!({"subject_id": 51928, "person_id": 390, "position": 22}),
+        json!({"subject_id": 262940, "person_id": 390, "position": 22}),
+        json!({"subject_id": 9956, "person_id": 390, "position": 22}),
+    ];
+    fs::write(
+        dir.join("subject-persons.jsonlines"),
+        subject_persons
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let subject_characters = [
+        // MAIN in all 4 Railgun anime entries
+        json!({"subject_id": 2585, "character_id": 3575, "type": 1}),
+        json!({"subject_id": 51928, "character_id": 3575, "type": 1}),
+        json!({"subject_id": 262940, "character_id": 3575, "type": 1}),
+        json!({"subject_id": 9956, "character_id": 3575, "type": 1}),
+        // MAIN in 2 Index anime entries (lower member count -> Railgun ranks #1!)
+        json!({"subject_id": 1014, "character_id": 3575, "type": 1}),
+        json!({"subject_id": 7843, "character_id": 3575, "type": 1}),
+        // CAMEO in Accelerator
+        json!({"subject_id": 262939, "character_id": 3575, "type": 3}),
+        // Manga (non-anime)
+        json!({"subject_id": 70001, "character_id": 3575, "type": 1}),
+    ];
+    fs::write(
+        dir.join("subject-characters.jsonlines"),
+        subject_characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let person_characters = [
+        json!({"person_id": 4670, "subject_id": 2585, "character_id": 3575, "summary": "Main"}),
+        json!({"person_id": 4670, "subject_id": 1014, "character_id": 3575, "summary": "Main"}),
+    ];
+    fs::write(
+        dir.join("person-characters.jsonlines"),
+        person_characters
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let data_root = tmp.path().join("data");
+    let cfg = make_config(
+        &data_root,
+        "http://127.0.0.1:9".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        None,
+        None,
+        SnapshotSourceMode::Local,
+    );
+    let registry = Arc::new(SqliteRegistryStore::open(&cfg.registry_db_path()).unwrap());
+    let snaps = Arc::new(SnapshotManager::new(cfg.clone(), registry.clone()).unwrap());
+    snaps.initialize().await.unwrap();
+    let (db, _) = snaps
+        .build_and_activate_local(&dir, "bl2-test", None, false)
+        .await
+        .unwrap();
+    // 3 anime Works: Railgun, Index, Accelerator (manga excluded)
+    assert_eq!(db.counts.works, 3);
+
+    let service = Arc::new(AksService::new(cfg, snaps, registry));
+    let app = build_router(service.clone());
+
+    let railgun_work_id = aks_work_id("bgm:2585");
+    let index_work_id = aks_work_id("bgm:1014");
+    let misaka_id = aks_character_id_from_bgm(3575);
+    let railgun_s_id = aks_subject_id_from_bgm(51928);
+    let jc_staff_id = aks_person_id_from_bgm(390);
+
+    // 1. Search WORK by season title ("超电磁炮S") returns canonical Railgun Work
+    let (st, wsearch) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/search")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"query": "超电磁炮S", "entityTypes": ["WORK"]}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(wsearch["data"]["results"][0]["id"], railgun_work_id);
+    assert_eq!(wsearch["data"]["results"][0]["work"]["firstAirYear"], 2009);
+
+    // 2. GET subject populates workId & work summary from materialized archive_works
+    let (st, s_val) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/v1/subjects/{railgun_s_id}?include=work&refresh=none"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_val["data"]["workId"], railgun_work_id);
+    assert_eq!(s_val["data"]["work"]["names"]["zh"], "某科学的超电磁炮");
+
+    // 3. GET character with workAppearances + ANIME + MAIN,SUPPORTING filters out CAMEO & manga
+    let (st, c_val) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/characters/{misaka_id}?include=workAppearances&mediaTypes=ANIME&roles=MAIN,SUPPORTING"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(c_val["data"]["primaryWorkSource"], "COMPUTED");
+    assert_eq!(c_val["data"]["primaryWork"]["id"], railgun_work_id);
+    let was = c_val["data"]["workAppearances"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(was.len(), 2); // Railgun & Index (no Accelerator CAMEO, no manga)
+    assert_eq!(was[0]["work"]["id"], railgun_work_id);
+    assert_eq!(was[0]["animeMemberCount"], 4);
+    assert_eq!(was[0]["isPrimaryWork"], true);
+    assert_eq!(was[0]["voiceActors"][0]["id"], aks_person_id_from_bgm(4670));
+    assert!(was[0]["relatedWorks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["relationCode"] == "SPINOFF" && r["workId"] == index_work_id));
+
+    // 4. Pin Index as primaryWork via PUT -> MANUAL_PINNED wins while keeping Railgun appearance
+    let (st, pin_resp) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/characters/{misaka_id}/primary-work"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"workId": index_work_id, "status": "MANUAL_PINNED"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pin_resp["data"]["primaryWorkSource"], "MANUAL_PINNED");
+    assert_eq!(pin_resp["data"]["primaryWork"]["id"], index_work_id);
+
+    let (st, c_after) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/characters/{misaka_id}?include=workAppearances&mediaTypes=ANIME&roles=MAIN,SUPPORTING"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(c_after["data"]["primaryWorkSource"], "MANUAL_PINNED");
+    assert_eq!(c_after["data"]["primaryWork"]["id"], index_work_id);
+    let was_after = c_after["data"]["workAppearances"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(was_after.len(), 2);
+    assert!(was_after
+        .iter()
+        .any(|w| w["work"]["id"] == index_work_id && w["isPrimaryWork"] == true));
+    assert!(was_after
+        .iter()
+        .any(|w| w["work"]["id"] == railgun_work_id && w["isPrimaryWork"] == false));
+
+    // 5. PUT /v1/works/{work_id} manual override beats archive default
+    let (st, uw) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/works/{railgun_work_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "names": {"original": "超電磁砲 (Pinned)", "zh": "超电磁炮 (人工)", "en": "Railgun", "aliases": []},
+                    "memberSubjectIds": [aks_subject_id_from_bgm(2585), railgun_s_id],
+                    "canonicalRootSubjectId": aks_subject_id_from_bgm(2585),
+                    "status": "MANUAL_PINNED"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(uw["data"]["names"]["zh"], "超电磁炮 (人工)");
+    assert_eq!(uw["data"]["members"].as_array().unwrap().len(), 2);
+
+    let (st, gw) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/works/{railgun_work_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gw["data"]["names"]["zh"], "超电磁炮 (人工)");
+
+    // 6. Person workCredits collapses 4 Railgun seasons into 1 Work credit
+    let (st, p_wc) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/people/{jc_staff_id}?include=workCredits"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let wc_items = p_wc["data"]["workCredits"]["items"].as_array().unwrap();
+    assert_eq!(wc_items.len(), 1);
+    assert_eq!(
+        wc_items[0]["matchedSubjectIds"].as_array().unwrap().len(),
+        4
+    );
+
+    // 7. MCP aks_get_character defaults to groupByWork=true returning primaryWork + workAppearances
+    let mcp_call = handle_mcp_request(
+        &service,
+        McpRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(42)),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "aks_get_character",
+                "arguments": {
+                    "characterId": misaka_id,
+                    "mediaTypes": ["ANIME"],
+                    "roles": ["MAIN", "SUPPORTING"]
+                }
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let ch = &mcp_call.result.unwrap()["structuredContent"]["character"];
+    assert_eq!(ch["primaryWork"]["id"], index_work_id);
+    assert_eq!(ch["workAppearances"]["total"], 2);
+}

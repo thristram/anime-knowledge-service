@@ -99,6 +99,7 @@ pub fn list_tools() -> Value {
                         "mediaTypes": { "type": "array", "items": { "type": "string" } },
                         "roles": { "type": "array", "items": { "type": "string" } },
                         "includeVoicedCharacters": { "type": "boolean" },
+                        "groupByWork": { "type": "boolean" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                         "cursor": { "type": "string" }
                     }
@@ -106,13 +107,15 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "aks_get_character",
-                "description": "Fetch a Character by aks_char_* ID with paginated appearances across anime and games.",
+                "description": "Fetch a Character by aks_char_* ID with primaryWork and Work-grouped appearances (or raw subject appearances when groupByWork=false).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["characterId"],
                     "properties": {
                         "characterId": { "type": "string" },
                         "mediaTypes": { "type": "array", "items": { "type": "string" } },
+                        "roles": { "type": "array", "items": { "type": "string", "enum": ["MAIN", "SUPPORTING", "CAMEO", "OTHER"] } },
+                        "groupByWork": { "type": "boolean", "default": true },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                     }
                 }
@@ -315,6 +318,13 @@ async fn call_tool(service: &Arc<AksService>, name: &str, args: Value) -> Result
             {
                 includes.push("voicedCharacters".to_string());
             }
+            if args
+                .get("groupByWork")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                includes.push("workCredits".to_string());
+            }
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -333,19 +343,23 @@ async fn call_tool(service: &Arc<AksService>, name: &str, args: Value) -> Result
                 .and_then(|v| v.as_str())
                 .ok_or("characterId is required")?;
             let media_types = string_array(&args, "mediaTypes");
+            let roles = string_array(&args, "roles");
+            let group_by_work = args
+                .get("groupByWork")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let includes = if group_by_work {
+                vec!["workAppearances".to_string()]
+            } else {
+                vec!["appearances".to_string()]
+            };
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(20)
                 .clamp(1, 50) as usize;
             let (meta, character) = service
-                .get_character(
-                    character_id,
-                    &["appearances".to_string()],
-                    &media_types,
-                    limit,
-                    None,
-                )
+                .get_character(character_id, &includes, &media_types, &roles, limit, None)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "knowledgeVersion": meta.knowledge_version, "character": character }))

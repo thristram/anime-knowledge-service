@@ -11,13 +11,14 @@ use serde_json::Value;
 
 use crate::bangumi::codetables::{
     decode_episode_type, decode_media_type, decode_person_type, decode_platform,
+    decode_subject_relation, is_strong_work_relation,
 };
 use crate::bangumi::infobox::{normalize_bangumi_date, parse_infobox};
 use crate::db::archive::{ArchiveCounts, ArchiveDb, ARCHIVE_SCHEMA_SQL, ARCHIVE_SCHEMA_VERSION};
 use crate::db::normalize_search_text;
 use crate::identity::{
     aks_character_id_from_bgm, aks_episode_id_from_bgm, aks_person_id_from_bgm,
-    aks_subject_id_from_bgm,
+    aks_subject_id_from_bgm, aks_work_id,
 };
 use crate::models::TagCount;
 
@@ -745,6 +746,9 @@ pub fn build_archive_db(
         }
     }
 
+    // 7. Offline precomputation (BL-2): materialize default Anime Works, cross-work relations, and Character->Work prominence.
+    materialize_works_and_character_attributions(&mut conn)?;
+
     // Metadata
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
@@ -869,4 +873,381 @@ pub async fn download_latest_bangumi_archive(
     };
 
     Ok((version, extract_dir, mappings_opt))
+}
+
+fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result<()> {
+    use std::collections::{BTreeSet, HashMap, VecDeque};
+
+    #[derive(Clone)]
+    struct AnimeNode {
+        bgm_id: i64,
+        aks_id: String,
+        format: String,
+        name: String,
+        name_cn: Option<String>,
+        name_en: Option<String>,
+        aliases: Vec<String>,
+        summary: Option<String>,
+        air_date: Option<String>,
+    }
+
+    let mut nodes: HashMap<i64, AnimeNode> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT bgm_id, aks_id, format, name, name_cn, name_en, aliases_json, summary, air_date
+             FROM subjects WHERE media_type_code = 2",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let aliases_json: String = r.get(6)?;
+            Ok(AnimeNode {
+                bgm_id: r.get(0)?,
+                aks_id: r.get(1)?,
+                format: r.get(2)?,
+                name: r.get(3)?,
+                name_cn: r.get(4)?,
+                name_en: r.get(5)?,
+                aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                summary: r.get(7)?,
+                air_date: r.get(8)?,
+            })
+        })?;
+        for row in rows {
+            let node = row?;
+            nodes.insert(node.bgm_id, node);
+        }
+    }
+
+    let mut strong_adj: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut has_internal_prequel: HashSet<i64> = HashSet::new();
+    let mut all_anime_edges: Vec<(i64, i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT subject_bgm_id, related_subject_bgm_id, relation_type_code FROM subject_relations",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (s, rs, code) = row?;
+            if !nodes.contains_key(&s) || !nodes.contains_key(&rs) {
+                continue;
+            }
+            let rel_code = decode_subject_relation(code);
+            all_anime_edges.push((s, rs, rel_code.clone()));
+            if is_strong_work_relation(&rel_code) {
+                strong_adj.entry(s).or_default().push(rs);
+                strong_adj.entry(rs).or_default().push(s);
+                if rel_code == "PREQUEL" {
+                    has_internal_prequel.insert(s);
+                } else if rel_code == "SEQUEL" {
+                    has_internal_prequel.insert(rs);
+                }
+            }
+        }
+    }
+
+    let mut sorted_ids: Vec<i64> = nodes.keys().copied().collect();
+    sorted_ids.sort();
+    let mut visited: HashSet<i64> = HashSet::new();
+    let mut work_id_by_bgm: HashMap<i64, String> = HashMap::new();
+    let mut root_bgm_by_work: HashMap<String, i64> = HashMap::new();
+    let mut first_year_by_work: HashMap<String, Option<i64>> = HashMap::new();
+
+    {
+        let tx = conn.transaction()?;
+        let mut ins_work = tx.prepare(
+            "INSERT OR REPLACE INTO archive_works (
+                aks_work_id, root_bgm_id, name, name_cn, name_en, aliases_json, summary, first_air_year, member_count
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        )?;
+        let mut ins_member = tx.prepare(
+            "INSERT OR REPLACE INTO archive_work_members (
+                subject_aks_id, subject_bgm_id, work_aks_id, relation_to_work, air_date
+             ) VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        let mut ins_lookup = tx.prepare(
+            "INSERT INTO name_lookup (norm_text, entity_type, aks_id, media_type, weight) VALUES (?1,'WORK',?2,'ANIME',?3)",
+        )?;
+        let mut ins_fts = tx.prepare("INSERT INTO works_fts (aks_id, norm_text) VALUES (?1,?2)")?;
+
+        for seed in sorted_ids {
+            if !visited.insert(seed) {
+                continue;
+            }
+            let mut comp: Vec<i64> = Vec::new();
+            let mut queue = VecDeque::new();
+            queue.push_back(seed);
+            while let Some(cur) = queue.pop_front() {
+                comp.push(cur);
+                if comp.len() >= 50 {
+                    break;
+                }
+                if let Some(neighbors) = strong_adj.get(&cur) {
+                    let mut sorted_n = neighbors.clone();
+                    sorted_n.sort();
+                    for n in sorted_n {
+                        if comp.len() + queue.len() >= 50 {
+                            break;
+                        }
+                        if visited.insert(n) {
+                            queue.push_back(n);
+                        }
+                    }
+                }
+            }
+
+            let root_bgm = *comp
+                .iter()
+                .min_by_key(|&&id| {
+                    let n = &nodes[&id];
+                    (
+                        u8::from(has_internal_prequel.contains(&id)),
+                        u8::from(n.format != "TV"),
+                        n.air_date.as_deref().unwrap_or("9999-99-99"),
+                        id,
+                    )
+                })
+                .unwrap();
+            let root = &nodes[&root_bgm];
+            let work_id = aks_work_id(&format!("bgm:{root_bgm}"));
+            let first_air_year = comp
+                .iter()
+                .filter_map(|id| {
+                    nodes[id]
+                        .air_date
+                        .as_deref()
+                        .and_then(|d| d.get(0..4))
+                        .and_then(|y| y.parse::<i64>().ok())
+                })
+                .min();
+
+            let mut all_aliases: Vec<String> = root.aliases.clone();
+            let mut norm_parts = Vec::new();
+            let mut seen_norm = HashSet::new();
+            for &id in &comp {
+                let n = &nodes[&id];
+                let rel_to_work = if id == root_bgm {
+                    "MAIN"
+                } else if n.format == "MOVIE" {
+                    "MOVIE"
+                } else if n.format == "OVA" {
+                    "OVA"
+                } else {
+                    "SEQUEL"
+                };
+                ins_member.execute(params![
+                    n.aks_id,
+                    n.bgm_id,
+                    work_id,
+                    rel_to_work,
+                    n.air_date
+                ])?;
+                work_id_by_bgm.insert(id, work_id.clone());
+
+                let weight = if id == root_bgm { 1.0 } else { 0.85 };
+                for candidate in [
+                    Some(n.name.as_str()),
+                    n.name_cn.as_deref(),
+                    n.name_en.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let norm = normalize_search_text(candidate);
+                    if !norm.is_empty() && seen_norm.insert(norm.clone()) {
+                        ins_lookup.execute(params![norm, work_id, weight])?;
+                        norm_parts.push(norm);
+                    }
+                    if id != root_bgm
+                        && all_aliases.len() < 30
+                        && !all_aliases.contains(&candidate.to_string())
+                    {
+                        all_aliases.push(candidate.to_string());
+                    }
+                }
+                for alias in &n.aliases {
+                    let norm = normalize_search_text(alias);
+                    if !norm.is_empty() && seen_norm.insert(norm.clone()) {
+                        ins_lookup.execute(params![norm, work_id, 0.7])?;
+                        norm_parts.push(norm);
+                    }
+                }
+            }
+
+            ins_work.execute(params![
+                work_id,
+                root_bgm,
+                root.name,
+                root.name_cn,
+                root.name_en,
+                serde_json::to_string(&all_aliases)?,
+                root.summary,
+                first_air_year,
+                comp.len() as i64
+            ])?;
+            if !norm_parts.is_empty() {
+                ins_fts.execute(params![work_id, norm_parts.join(" ")])?;
+            }
+            root_bgm_by_work.insert(work_id.clone(), root_bgm);
+            first_year_by_work.insert(work_id, first_air_year);
+        }
+
+        drop(ins_work);
+        drop(ins_member);
+        drop(ins_lookup);
+        drop(ins_fts);
+        tx.commit()?;
+    }
+
+    {
+        let tx = conn.transaction()?;
+        let mut ins_wrel = tx.prepare(
+            "INSERT OR IGNORE INTO archive_work_relations (work_aks_id, related_work_aks_id, relation_code) VALUES (?1,?2,?3)",
+        )?;
+        for (s, rs, rel_code) in all_anime_edges {
+            if let (Some(wa), Some(wb)) = (work_id_by_bgm.get(&s), work_id_by_bgm.get(&rs)) {
+                if wa != wb {
+                    ins_wrel.execute(params![wa, wb, rel_code])?;
+                }
+            }
+        }
+        drop(ins_wrel);
+        tx.commit()?;
+    }
+
+    struct CharWorkAgg {
+        character_aks_id: String,
+        character_bgm_id: i64,
+        work_aks_id: String,
+        highest_role_code: i64,
+        subject_ids: BTreeSet<String>,
+        in_root: bool,
+    }
+    let mut aggs: HashMap<(String, String), CharWorkAgg> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT c.aks_id, sc.character_bgm_id, wm.work_aks_id, sc.role_type_code, s.aks_id, sc.subject_bgm_id
+             FROM subject_characters sc
+             JOIN characters c ON c.bgm_id = sc.character_bgm_id
+             JOIN archive_work_members wm ON wm.subject_bgm_id = sc.subject_bgm_id
+             JOIN subjects s ON s.bgm_id = sc.subject_bgm_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let char_aks: String = r.get(0)?;
+            let char_bgm: i64 = r.get(1)?;
+            let work_aks: String = r.get(2)?;
+            let raw_role: i64 = r.get(3)?;
+            let role_code = if (1..=3).contains(&raw_role) {
+                raw_role
+            } else {
+                4
+            };
+            let subj_aks: String = r.get(4)?;
+            let subj_bgm: i64 = r.get(5)?;
+            let in_root = root_bgm_by_work.get(&work_aks) == Some(&subj_bgm);
+
+            let entry = aggs
+                .entry((char_aks.clone(), work_aks.clone()))
+                .or_insert_with(|| CharWorkAgg {
+                    character_aks_id: char_aks,
+                    character_bgm_id: char_bgm,
+                    work_aks_id: work_aks,
+                    highest_role_code: role_code,
+                    subject_ids: BTreeSet::new(),
+                    in_root: false,
+                });
+            entry.highest_role_code = entry.highest_role_code.min(role_code);
+            entry.subject_ids.insert(subj_aks);
+            entry.in_root |= in_root;
+        }
+    }
+
+    let mut by_char: HashMap<String, Vec<CharWorkAgg>> = HashMap::new();
+    for agg in aggs.into_values() {
+        by_char
+            .entry(agg.character_aks_id.clone())
+            .or_default()
+            .push(agg);
+    }
+
+    let tx = conn.transaction()?;
+    let mut ins_cw = tx.prepare(
+        "INSERT OR REPLACE INTO archive_character_works (
+            character_aks_id, character_bgm_id, work_aks_id, highest_role_code, highest_role,
+            media_types_json, anime_member_count, matched_subject_ids_json, prominence_score, is_default_primary
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+    )?;
+    let media_types_json = r#"["ANIME"]"#;
+    for (_, mut list) in by_char {
+        let scored: Vec<(f64, CharWorkAgg)> = list
+            .drain(..)
+            .map(|agg| {
+                let role_base = match agg.highest_role_code {
+                    1 => 0.55,
+                    2 => 0.30,
+                    3 => 0.10,
+                    _ => 0.05,
+                };
+                let count_bonus = (agg.subject_ids.len().min(5) as f64) * 0.06;
+                let root_bonus = if agg.in_root { 0.10 } else { 0.0 };
+                let score =
+                    ((role_base + count_bonus + root_bonus).min(0.99) * 100.0).round() / 100.0;
+                (score, agg)
+            })
+            .collect();
+
+        let primary_idx = scored
+            .iter()
+            .enumerate()
+            .min_by(|(_, (sa, aa)), (_, (sb, ab))| {
+                sb.partial_cmp(sa)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(aa.highest_role_code.cmp(&ab.highest_role_code))
+                    .then(ab.subject_ids.len().cmp(&aa.subject_ids.len()))
+                    .then(
+                        first_year_by_work
+                            .get(&aa.work_aks_id)
+                            .and_then(|y| *y)
+                            .unwrap_or(9999)
+                            .cmp(
+                                &first_year_by_work
+                                    .get(&ab.work_aks_id)
+                                    .and_then(|y| *y)
+                                    .unwrap_or(9999),
+                            ),
+                    )
+                    .then(aa.work_aks_id.cmp(&ab.work_aks_id))
+            })
+            .map(|(i, _)| i);
+
+        for (idx, (score, agg)) in scored.into_iter().enumerate() {
+            let role_str = match agg.highest_role_code {
+                1 => "MAIN",
+                2 => "SUPPORTING",
+                3 => "CAMEO",
+                _ => "OTHER",
+            };
+            let subj_vec: Vec<String> = agg.subject_ids.into_iter().collect();
+            ins_cw.execute(params![
+                agg.character_aks_id,
+                agg.character_bgm_id,
+                agg.work_aks_id,
+                agg.highest_role_code,
+                role_str,
+                media_types_json,
+                subj_vec.len() as i64,
+                serde_json::to_string(&subj_vec)?,
+                score,
+                i64::from(Some(idx) == primary_idx)
+            ])?;
+        }
+    }
+    drop(ins_cw);
+    tx.commit()?;
+    Ok(())
 }
