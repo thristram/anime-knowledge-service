@@ -39,8 +39,10 @@ Open `thristram-auth` Admin (`/admin/oauth`) and register a client for `AnimeRea
 OIDC_ISSUER=<exact issuer from discovery>
 OIDC_CLIENT_ID=<client_id>
 OIDC_CLIENT_SECRET=<client_secret>
-# Required for thristram-auth 1.6.x (Basic auth fails to percent-decode underscores in secret)
-OIDC_TOKEN_AUTH_METHOD=client_secret_post
+# Must match the client's token_endpoint_auth_method in thristram-auth /admin/oauth.
+# New web/local clients created in /admin/oauth default to client_secret_basic;
+# only set client_secret_post if you explicitly switched the client to POST.
+OIDC_TOKEN_AUTH_METHOD=client_secret_basic
 OIDC_SCOPE=openid profile email
 APP_URL=http://localhost:3000
 # Generate with: openssl rand -hex 32
