@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -247,6 +248,16 @@ impl RegistryStore for PostgresRegistryStore {
         r: &ExternalRef,
         force: bool,
     ) -> Result<bool> {
+        self.upsert_external_ref_as(aks_id, r, force, None).await
+    }
+
+    async fn upsert_external_ref_as(
+        &self,
+        aks_id: &str,
+        r: &ExternalRef,
+        force: bool,
+        updated_by: Option<&str>,
+    ) -> Result<bool> {
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT mapping_status, external_id FROM external_refs
              WHERE aks_id = $1 AND provider = $2 AND entity_type = $3",
@@ -286,8 +297,8 @@ impl RegistryStore for PostgresRegistryStore {
         sqlx::query(
             "INSERT INTO external_refs (
                 aks_id, provider, entity_type, external_id, mapping_status, confidence,
-                season_number, episode_offset, meta_json, source, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                season_number, episode_offset, meta_json, source, updated_by, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (aks_id, provider, entity_type) DO UPDATE SET
                 external_id = EXCLUDED.external_id,
                 mapping_status = EXCLUDED.mapping_status,
@@ -296,6 +307,7 @@ impl RegistryStore for PostgresRegistryStore {
                 episode_offset = COALESCE(EXCLUDED.episode_offset, external_refs.episode_offset),
                 meta_json = COALESCE(EXCLUDED.meta_json, external_refs.meta_json),
                 source = EXCLUDED.source,
+                updated_by = COALESCE(EXCLUDED.updated_by, external_refs.updated_by),
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(aks_id)
@@ -308,6 +320,7 @@ impl RegistryStore for PostgresRegistryStore {
         .bind(offset_i32)
         .bind(meta_json)
         .bind(source)
+        .bind(updated_by)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -333,17 +346,23 @@ impl RegistryStore for PostgresRegistryStore {
     }
 
     async fn save_work(&self, work: &Work) -> Result<()> {
+        self.save_work_as(work, None).await
+    }
+
+    async fn save_work_as(&self, work: &Work, updated_by: Option<&str>) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let payload = serde_json::to_string(work)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO works (aks_work_id, payload_json, updated_at) VALUES ($1, $2, $3)
+            "INSERT INTO works (aks_work_id, payload_json, updated_by, updated_at) VALUES ($1, $2, $3, $4)
              ON CONFLICT (aks_work_id) DO UPDATE SET
                 payload_json = EXCLUDED.payload_json,
+                updated_by = COALESCE(EXCLUDED.updated_by, works.updated_by),
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(&work.id)
         .bind(payload)
+        .bind(updated_by)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -387,18 +406,31 @@ impl RegistryStore for PostgresRegistryStore {
         work_id: &str,
         status: &str,
     ) -> Result<()> {
+        self.upsert_character_work_pin_as(character_id, work_id, status, None)
+            .await
+    }
+
+    async fn upsert_character_work_pin_as(
+        &self,
+        character_id: &str,
+        work_id: &str,
+        status: &str,
+        updated_by: Option<&str>,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_at)
-             VALUES ($1, $2, $3, $4)
+            "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_by, updated_at)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (character_aks_id) DO UPDATE SET
                 work_aks_id = EXCLUDED.work_aks_id,
                 status = EXCLUDED.status,
+                updated_by = COALESCE(EXCLUDED.updated_by, character_work_pins.updated_by),
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(character_id)
         .bind(work_id)
         .bind(status)
+        .bind(updated_by)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -704,6 +736,191 @@ impl RegistryStore for PostgresRegistryStore {
         }
         Ok(summary)
     }
+
+    async fn resolve_redirects_batch(&self, aks_ids: &[String]) -> Result<HashMap<String, String>> {
+        if aks_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut current_map: HashMap<String, String> =
+            aks_ids.iter().map(|id| (id.clone(), id.clone())).collect();
+        let mut frontier: Vec<String> = aks_ids.to_vec();
+
+        for _ in 0..8 {
+            if frontier.is_empty() {
+                break;
+            }
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT old_aks_id, new_aks_id FROM entity_redirects WHERE old_aks_id = ANY($1)",
+            )
+            .bind(&frontier)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let step: HashMap<String, String> = rows.into_iter().collect();
+            let mut next_frontier = Vec::new();
+            for cur in current_map.values_mut() {
+                if let Some(target) = step.get(cur) {
+                    if target != cur {
+                        *cur = target.clone();
+                        next_frontier.push(target.clone());
+                    }
+                }
+            }
+            next_frontier.sort();
+            next_frontier.dedup();
+            frontier = next_frontier;
+        }
+
+        Ok(current_map
+            .into_iter()
+            .filter(|(orig, final_id)| orig != final_id)
+            .collect())
+    }
+
+    async fn get_external_refs_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ExternalRef>>> {
+        if aks_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT aks_id, provider, entity_type, external_id, mapping_status, confidence,
+                    season_number, episode_offset, meta_json, source
+             FROM external_refs
+             WHERE aks_id = ANY($1)
+             ORDER BY aks_id ASC, provider ASC, entity_type ASC",
+        )
+        .bind(aks_ids)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out: HashMap<String, Vec<ExternalRef>> = HashMap::new();
+        for r in rows {
+            let aks_id: String = r.get(0);
+            let provider: String = r.get(1);
+            let entity_type: String = r.get(2);
+            let external_id: String = r.get(3);
+            let status_str: String = r.get(4);
+            let confidence: f64 = r.get(5);
+            let season_number: Option<i32> = r.get(6);
+            let episode_offset: Option<i32> = r.get(7);
+            let meta_json: Option<String> = r.get(8);
+            let source: String = r.get(9);
+            let meta: Option<ExternalRefMeta> =
+                meta_json.and_then(|s| serde_json::from_str(&s).ok());
+            out.entry(aks_id).or_default().push(ExternalRef {
+                url: build_external_url(&provider, &entity_type, &external_id),
+                provider,
+                entity_type,
+                external_id,
+                mapping_status: MappingStatus::parse_lossy(&status_str),
+                confidence,
+                season_number: season_number.map(i64::from),
+                episode_offset: episode_offset.map(i64::from),
+                meta,
+                source: Some(source),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn get_work_ids_for_subjects_batch(
+        &self,
+        subject_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        if subject_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT aks_subject_id, aks_work_id FROM work_members WHERE aks_subject_id = ANY($1)",
+        )
+        .bind(subject_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn get_works_batch(&self, work_ids: &[String]) -> Result<HashMap<String, Work>> {
+        if work_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT aks_work_id, payload_json FROM works WHERE aks_work_id = ANY($1)",
+        )
+        .bind(work_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for (wid, json) in rows {
+            if let Ok(w) = serde_json::from_str::<Work>(&json) {
+                out.insert(wid, w);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_live_subjects_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, CachedEntry<Subject>>> {
+        if aks_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT aks_id, payload_json, fetched_at, expires_at
+             FROM live_subjects WHERE aks_id = ANY($1)",
+        )
+        .bind(aks_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for (id, json, fetched_at, expires_at) in rows {
+            if let Ok(value) = serde_json::from_str::<Subject>(&json) {
+                out.insert(
+                    id,
+                    CachedEntry {
+                        value,
+                        fetched_at,
+                        expires_at,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_live_episodes_batch(
+        &self,
+        subject_ids: &[String],
+    ) -> Result<HashMap<String, CachedEntry<Vec<Episode>>>> {
+        if subject_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT aks_subject_id, payload_json, fetched_at, expires_at
+             FROM live_episodes WHERE aks_subject_id = ANY($1)",
+        )
+        .bind(subject_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for (id, json, fetched_at, expires_at) in rows {
+            if let Ok(value) = serde_json::from_str::<Vec<Episode>>(&json) {
+                out.insert(
+                    id,
+                    CachedEntry {
+                        value,
+                        fetched_at,
+                        expires_at,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +1029,28 @@ mod tests {
             store.get_character_work_pin(&char_id).await.unwrap(),
             Some((work_id.clone(), "MANUAL_PINNED".to_string()))
         );
+
+        // Batch methods (single round-trip per table)
+        let batch_redir = store
+            .resolve_redirects_batch(std::slice::from_ref(&old_id))
+            .await
+            .unwrap();
+        assert_eq!(batch_redir.get(&old_id), Some(&subj_id));
+        let batch_refs = store
+            .get_external_refs_batch(std::slice::from_ref(&subj_id))
+            .await
+            .unwrap();
+        assert_eq!(batch_refs.get(&subj_id).unwrap().len(), 1);
+        let batch_wids = store
+            .get_work_ids_for_subjects_batch(std::slice::from_ref(&subj_id))
+            .await
+            .unwrap();
+        assert_eq!(batch_wids.get(&subj_id), Some(&work_id));
+        let batch_works = store
+            .get_works_batch(std::slice::from_ref(&work_id))
+            .await
+            .unwrap();
+        assert!(batch_works.contains_key(&work_id));
 
         // Clean up synthetic test records
         sqlx::query("DELETE FROM external_refs WHERE aks_id = $1")

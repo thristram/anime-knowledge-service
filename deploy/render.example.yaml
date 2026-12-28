@@ -28,6 +28,22 @@ services:
       # Secrets (minimum 32 chars for AKS_AUTH_TOKEN)
       - key: AKS_AUTH_TOKEN
         sync: false
+      - key: AKS_READ_TOKEN
+        sync: false
+      - key: AKS_WRITE_TOKEN
+        sync: false
+      - key: AKS_ADMIN_TOKEN
+        sync: false
+      - key: OIDC_ISSUER
+        sync: false
+      - key: OIDC_JWKS_URI
+        sync: false
+      - key: OIDC_AUDIENCE
+        sync: false
+      - key: AKS_CURATOR_SUBS
+        sync: false
+      - key: AKS_ADMIN_SUBS
+        sync: false
       # Optional shared Neon Postgres URL for multi-node registry state
       - key: REGISTRY_DB_URL
         sync: false

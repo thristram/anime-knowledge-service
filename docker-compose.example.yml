@@ -20,9 +20,17 @@ services:
       # Server
       AKS_HOST: 0.0.0.0
       AKS_PORT: 4320
-      # Required when binding to 0.0.0.0 (minimum 32 chars).
-      # Generate with: openssl rand -hex 32
+      # Auth: configure AKS_AUTH_TOKEN (legacy full-access) OR 3-tier tokens / OIDC_ISSUER.
+      # Generate tokens with: openssl rand -hex 32
       AKS_AUTH_TOKEN: "replace-with-at-least-32-random-chars"
+      # AKS_READ_TOKEN: ""
+      # AKS_WRITE_TOKEN: ""
+      # AKS_ADMIN_TOKEN: ""
+      # OIDC_ISSUER: "https://auth.example.com/api/auth"
+      # OIDC_JWKS_URI: ""
+      # OIDC_AUDIENCE: ""
+      # AKS_CURATOR_SUBS: "<your-oidc-sub>"
+      # AKS_ADMIN_SUBS: "<your-oidc-sub>"
       AKS_DATA_ROOT: /data
       AKS_LOG: info
       # Optional shared registry Postgres (e.g. Neon pooled connection string).

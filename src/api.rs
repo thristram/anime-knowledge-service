@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
-use subtle::ConstantTimeEq;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
 
+use crate::auth::{require_tier, AuthPrincipal, AuthTier, AuthVerifier};
 use crate::config::SnapshotSourceMode;
-use crate::error::{AksError, AksResult};
+use crate::error::AksResult;
 use crate::mcp::{handle_mcp_http, McpRequest};
 use crate::models::{
     ApiEnvelope, BatchSubjectsRequest, BatchSubjectsResponse, Character, Episode, EpisodesResponse,
@@ -58,68 +58,70 @@ use crate::service::AksService;
 pub struct ApiDoc;
 
 pub fn build_router(service: Arc<AksService>) -> Router {
-    let auth_token = service.config.auth_token.clone();
+    let verifier = Arc::new(AuthVerifier::new(service.config.auth.clone()));
     let max_body = service.config.max_body_bytes;
 
-    let v1_routes = Router::new()
+    let read_routes = Router::new()
         .route("/status", get(status))
         .route("/search", post(search))
-        .route("/works/{work_id}", get(get_work).put(upsert_work))
+        .route("/works/{work_id}", get(get_work))
         .route("/works/propose", post(propose_works))
         .route("/subjects/batch", post(batch_subjects))
         .route("/subjects/{subject_id}", get(get_subject))
         .route("/subjects/{subject_id}/episodes", get(get_subject_episodes))
+        .route("/episodes/{episode_id}", get(get_episode))
+        .route("/people/{person_id}", get(get_person))
+        .route("/characters/{character_id}", get(get_character))
+        .route("/resolve/external", post(resolve_external))
+        .layer(middleware::from_fn_with_state(
+            (verifier.clone(), AuthTier::Read),
+            require_tier,
+        ));
+
+    let write_routes = Router::new()
+        .route("/works/{work_id}", put(upsert_work))
         .route(
             "/subjects/{subject_id}/mappings",
             put(upsert_subject_mapping),
         )
         .route("/subjects/{subject_id}/sync", post(sync_subject))
-        .route("/episodes/{episode_id}", get(get_episode))
-        .route("/people/{person_id}", get(get_person))
-        .route("/characters/{character_id}", get(get_character))
         .route(
             "/characters/{character_id}/primary-work",
             put(pin_character_primary_work),
         )
-        .route("/resolve/external", post(resolve_external))
+        .layer(middleware::from_fn_with_state(
+            (verifier.clone(), AuthTier::Write),
+            require_tier,
+        ));
+
+    let admin_routes = Router::new()
         .route("/admin/ingest/status", get(ingest_status))
         .route("/admin/ingest/trigger", post(ingest_trigger))
         .layer(middleware::from_fn_with_state(
-            auth_token.clone(),
-            bearer_auth,
+            (verifier.clone(), AuthTier::Admin),
+            require_tier,
         ));
+
+    let mcp_route =
+        Router::new()
+            .route("/mcp", post(mcp_http_handler))
+            .layer(middleware::from_fn_with_state(
+                (verifier, AuthTier::Read),
+                require_tier,
+            ));
+
+    let v1_routes = read_routes.merge(write_routes).merge(admin_routes);
 
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/openapi.json", get(openapi_json))
-        .route("/mcp", post(mcp_http_handler))
+        .merge(mcp_route)
         .nest("/v1", v1_routes)
         .layer(RequestBodyLimitLayer::new(max_body))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(service)
-}
-
-async fn bearer_auth(State(expected): State<Option<String>>, req: Request, next: Next) -> Response {
-    if let Some(token) = expected.as_deref() {
-        let supplied = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .unwrap_or("");
-        let ok = supplied.len() == token.len()
-            && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()));
-        if !ok {
-            return AksError::Unauthorized("Missing or invalid bearer token".to_string())
-                .into_response();
-        }
-    }
-    next.run(req).await
 }
 
 async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
@@ -161,12 +163,51 @@ async fn status(State(service): State<Arc<AksService>>) -> AksResult<Json<Status
     Ok(Json(service.status().await?))
 }
 
+fn clamp_fallback(req_fallback: &str, allow_live: bool) -> (String, Option<String>) {
+    if !allow_live && req_fallback.eq_ignore_ascii_case("live") {
+        (
+            "local".to_string(),
+            Some(
+                "Live upstream fallback restricted to curator/write tier; served from snapshot"
+                    .to_string(),
+            ),
+        )
+    } else {
+        (req_fallback.to_string(), None)
+    }
+}
+
+fn clamp_refresh(req_refresh: &str, allow_live: bool) -> (String, Option<String>) {
+    if !allow_live
+        && (req_refresh.eq_ignore_ascii_case("live") || req_refresh.eq_ignore_ascii_case("auto"))
+    {
+        let warn = if req_refresh.eq_ignore_ascii_case("live") {
+            Some(
+                "Live upstream refresh restricted to curator/write tier; served from snapshot"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        ("snapshot".to_string(), warn)
+    } else {
+        (req_refresh.to_string(), None)
+    }
+}
+
 #[utoipa::path(post, path = "/v1/search", request_body = SearchRequest, responses((status = 200, body = ApiEnvelope<SearchResponse>)))]
 async fn search(
     State(service): State<Arc<AksService>>,
-    Json(req): Json<SearchRequest>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Json(mut req): Json<SearchRequest>,
 ) -> AksResult<Json<ApiEnvelope<SearchResponse>>> {
-    let (meta, data) = service.search(&req).await?;
+    let allow_live = principal.map(|p| p.allow_live_upstream).unwrap_or(true);
+    let (fb, warn) = clamp_fallback(&req.fallback, allow_live);
+    req.fallback = fb;
+    let (mut meta, data) = service.search(&req).await?;
+    if let Some(w) = warn {
+        meta.warnings.push(w);
+    }
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
@@ -197,21 +238,35 @@ struct SubjectQuery {
 #[utoipa::path(get, path = "/v1/subjects/{subject_id}", responses((status = 200, body = ApiEnvelope<Subject>)))]
 async fn get_subject(
     State(service): State<Arc<AksService>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(subject_id): Path<String>,
     Query(q): Query<SubjectQuery>,
 ) -> AksResult<Json<ApiEnvelope<Subject>>> {
+    let allow_live = principal.map(|p| p.allow_live_upstream).unwrap_or(true);
     let includes = split_csv(q.include.as_deref());
-    let refresh = q.refresh.as_deref().unwrap_or("auto");
-    let (meta, data) = service.get_subject(&subject_id, &includes, refresh).await?;
+    let (refresh, warn) = clamp_refresh(q.refresh.as_deref().unwrap_or("auto"), allow_live);
+    let (mut meta, data) = service
+        .get_subject(&subject_id, &includes, &refresh)
+        .await?;
+    if let Some(w) = warn {
+        meta.warnings.push(w);
+    }
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
 #[utoipa::path(post, path = "/v1/subjects/batch", request_body = BatchSubjectsRequest, responses((status = 200, body = ApiEnvelope<BatchSubjectsResponse>)))]
 async fn batch_subjects(
     State(service): State<Arc<AksService>>,
-    Json(req): Json<BatchSubjectsRequest>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Json(mut req): Json<BatchSubjectsRequest>,
 ) -> AksResult<Json<ApiEnvelope<BatchSubjectsResponse>>> {
-    let (meta, data) = service.batch_subjects(&req).await?;
+    let allow_live = principal.map(|p| p.allow_live_upstream).unwrap_or(true);
+    let (refresh, warn) = clamp_refresh(&req.refresh, allow_live);
+    req.refresh = refresh;
+    let (mut meta, data) = service.batch_subjects(&req).await?;
+    if let Some(w) = warn {
+        meta.warnings.push(w);
+    }
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
@@ -224,24 +279,33 @@ struct EpisodesQuery {
 #[utoipa::path(get, path = "/v1/subjects/{subject_id}/episodes", responses((status = 200, body = ApiEnvelope<EpisodesResponse>)))]
 async fn get_subject_episodes(
     State(service): State<Arc<AksService>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(subject_id): Path<String>,
     Query(q): Query<EpisodesQuery>,
 ) -> AksResult<Json<ApiEnvelope<EpisodesResponse>>> {
+    let allow_live = principal.map(|p| p.allow_live_upstream).unwrap_or(true);
     let types = split_csv(q.types.as_deref());
-    let refresh = q.refresh.as_deref().unwrap_or("auto");
-    let (meta, data) = service
-        .get_subject_episodes(&subject_id, &types, refresh)
+    let (refresh, warn) = clamp_refresh(q.refresh.as_deref().unwrap_or("auto"), allow_live);
+    let (mut meta, data) = service
+        .get_subject_episodes(&subject_id, &types, &refresh)
         .await?;
+    if let Some(w) = warn {
+        meta.warnings.push(w);
+    }
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
 #[utoipa::path(put, path = "/v1/subjects/{subject_id}/mappings", request_body = UpsertMappingRequest, responses((status = 200, body = ApiEnvelope<UpsertMappingResponse>)))]
 async fn upsert_subject_mapping(
     State(service): State<Arc<AksService>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(subject_id): Path<String>,
     Json(req): Json<UpsertMappingRequest>,
 ) -> AksResult<Json<ApiEnvelope<UpsertMappingResponse>>> {
-    let (meta, data) = service.upsert_subject_mapping(&subject_id, &req).await?;
+    let actor = principal.as_ref().map(|p| p.actor.as_str());
+    let (meta, data) = service
+        .upsert_subject_mapping_as(&subject_id, &req, actor)
+        .await?;
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
@@ -332,21 +396,25 @@ async fn get_character(
 #[utoipa::path(put, path = "/v1/works/{work_id}", request_body = UpsertWorkRequest, responses((status = 200, body = ApiEnvelope<Work>)))]
 async fn upsert_work(
     State(service): State<Arc<AksService>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(work_id): Path<String>,
     Json(req): Json<UpsertWorkRequest>,
 ) -> AksResult<Json<ApiEnvelope<Work>>> {
-    let (meta, data) = service.upsert_work(&work_id, &req).await?;
+    let actor = principal.as_ref().map(|p| p.actor.as_str());
+    let (meta, data) = service.upsert_work_as(&work_id, &req, actor).await?;
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 
 #[utoipa::path(put, path = "/v1/characters/{character_id}/primary-work", request_body = PinCharacterPrimaryWorkRequest, responses((status = 200, body = ApiEnvelope<PinCharacterPrimaryWorkResponse>)))]
 async fn pin_character_primary_work(
     State(service): State<Arc<AksService>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(character_id): Path<String>,
     Json(req): Json<PinCharacterPrimaryWorkRequest>,
 ) -> AksResult<Json<ApiEnvelope<PinCharacterPrimaryWorkResponse>>> {
+    let actor = principal.as_ref().map(|p| p.actor.as_str());
     let (meta, data) = service
-        .pin_character_primary_work(&character_id, &req)
+        .pin_character_primary_work_as(&character_id, &req, actor)
         .await?;
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
@@ -354,9 +422,16 @@ async fn pin_character_primary_work(
 #[utoipa::path(post, path = "/v1/resolve/external", request_body = ResolveExternalRequest, responses((status = 200, body = ApiEnvelope<ResolveExternalResponse>)))]
 async fn resolve_external(
     State(service): State<Arc<AksService>>,
-    Json(req): Json<ResolveExternalRequest>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Json(mut req): Json<ResolveExternalRequest>,
 ) -> AksResult<Json<ApiEnvelope<ResolveExternalResponse>>> {
-    let (meta, data) = service.resolve_external(&req).await?;
+    let allow_live = principal.map(|p| p.allow_live_upstream).unwrap_or(true);
+    let (fb, warn) = clamp_fallback(&req.fallback, allow_live);
+    req.fallback = fb;
+    let (mut meta, data) = service.resolve_external(&req).await?;
+    if let Some(w) = warn {
+        meta.warnings.push(w);
+    }
     Ok(Json(ApiEnvelope::new(meta, data)))
 }
 

@@ -13,7 +13,9 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use anime_knowledge_service::api::build_router;
-use anime_knowledge_service::config::{AppConfig, ProviderConfig, R2Config, SnapshotSourceMode};
+use anime_knowledge_service::config::{
+    AppConfig, AuthConfig, ProviderConfig, R2Config, SnapshotSourceMode,
+};
 use anime_knowledge_service::db::registry::{RegistryStore, SqliteRegistryStore};
 use anime_knowledge_service::identity::{
     aks_character_id_from_bgm, aks_episode_id_from_bgm, aks_person_id_from_bgm,
@@ -314,7 +316,11 @@ fn make_config(
     AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        auth_token: auth,
+        auth_token: auth.clone(),
+        auth: AuthConfig {
+            legacy_auth_token: auth,
+            ..Default::default()
+        },
         data_root: data_root.to_path_buf(),
         registry_db_url: None,
         max_body_bytes: 2 * 1024 * 1024,
@@ -1100,6 +1106,7 @@ async fn bl9_search_romaji_codetables_and_work_root_selection() {
         host: "127.0.0.1".into(),
         port: 0,
         auth_token: None,
+        auth: AuthConfig::default(),
         data_root: data_root.clone(),
         registry_db_url: None,
         max_body_bytes: 2 * 1024 * 1024,
@@ -1230,4 +1237,279 @@ async fn bl9_search_romaji_codetables_and_work_root_selection() {
         .collect();
     assert!(labels.contains(&"Design Manager"));
     assert!(labels.contains(&"Script/Screenplay"));
+}
+
+#[tokio::test]
+async fn bl7_three_tier_auth_oidc_jwks_and_mcp_protection() {
+    use data_encoding::BASE64URL_NOPAD;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    // 1. Generate ephemeral Ed25519 keypair + serve mock OIDC discovery + JWKS
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let x_b64 = BASE64URL_NOPAD.encode(pair.public_key().as_ref());
+    let kid = "test-ed25519-1";
+    let encoding_key = EncodingKey::from_ed_der(pkcs8.as_ref());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let jwks_url = format!("{issuer}/jwks.json");
+    let issuer_for_server = issuer.clone();
+    let jwks_url_for_server = jwks_url.clone();
+    let x_for_server = x_b64.clone();
+
+    let oidc_app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let iss = issuer_for_server.clone();
+                let jwks = jwks_url_for_server.clone();
+                async move { Json(json!({ "issuer": iss, "jwks_uri": jwks })) }
+            }),
+        )
+        .route(
+            "/jwks.json",
+            axum::routing::get(move || {
+                let x = x_for_server.clone();
+                async move {
+                    Json(json!({
+                        "keys": [{
+                            "kty": "OKP",
+                            "crv": "Ed25519",
+                            "alg": "EdDSA",
+                            "use": "sig",
+                            "kid": kid,
+                            "x": x
+                        }]
+                    }))
+                }
+            }),
+        );
+    let _oidc_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, oidc_app).await;
+    });
+
+    let sign_jwt = |iss: &str, sub: &str, aud: &str, exp_offset_secs: i64| {
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(kid.to_string());
+        let exp = (chrono::Utc::now().timestamp() + exp_offset_secs) as usize;
+        encode(
+            &header,
+            &json!({ "iss": iss, "sub": sub, "aud": aud, "exp": exp }),
+            &encoding_key,
+        )
+        .unwrap()
+    };
+
+    // 2. Build minimal AKS snapshot + 3-tier AuthConfig
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    write_fixture_archive(&archive_dir);
+    let data_root = tmp.path().join("data");
+    std::fs::create_dir_all(&data_root).unwrap();
+
+    let mut cfg = make_config(
+        &data_root,
+        "http://127.0.0.1:9".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        None,
+        None,
+        SnapshotSourceMode::Local,
+    );
+    cfg.auth = AuthConfig {
+        legacy_auth_token: None,
+        read_token: Some("r".repeat(32)),
+        write_token: Some("w".repeat(32)),
+        admin_token: Some("a".repeat(32)),
+        oidc_issuer: Some(issuer.clone()),
+        oidc_jwks_uri: None,
+        oidc_audience: Some("aks-api".to_string()),
+        curator_identities: vec!["user-curator".to_string()],
+        admin_identities: vec!["user-admin".to_string()],
+    };
+
+    let registry = Arc::new(SqliteRegistryStore::open_in_memory().unwrap());
+    let snapshots = Arc::new(SnapshotManager::new(cfg.clone(), registry.clone()).unwrap());
+    snapshots.initialize().await.unwrap();
+    snapshots
+        .build_and_activate_local(&archive_dir, "2026-12-27-auth", None, false)
+        .await
+        .unwrap();
+    let service = Arc::new(AksService::new(cfg, snapshots, registry.clone()));
+    let app = build_router(service);
+
+    // Unauthenticated requests -> 401 (including /mcp!)
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Static read token -> 200 on status & /mcp, 403 on write & admin
+    let read_tok = "r".repeat(32);
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/status")
+            .header("authorization", format!("Bearer {read_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {read_tok}"))
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let subj_id = aks_subject_id_from_bgm(369304);
+    let pin_body = json!({
+        "provider": "mikanani",
+        "entityType": "bangumi",
+        "externalId": "2278",
+        "status": "MANUAL_PINNED"
+    })
+    .to_string();
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/subjects/{subj_id}/mappings"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {read_tok}"))
+            .body(Body::from(pin_body.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Normal OIDC user -> 200 read, live fallback clamped with warning, 403 write
+    let viewer_jwt = sign_jwt(&issuer, "user-viewer", "aks-api", 300);
+    let (st, search_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/search")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {viewer_jwt}"))
+            .body(Body::from(
+                json!({ "query": "咒术", "fallback": "live" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let warnings = search_res["meta"]["warnings"].as_array().unwrap();
+    assert!(!warnings.is_empty());
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/subjects/{subj_id}/mappings"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {viewer_jwt}"))
+            .body(Body::from(pin_body.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Expired / wrong-issuer / wrong-audience JWTs -> 401
+    for bad in [
+        sign_jwt(&issuer, "user-viewer", "aks-api", -600),
+        sign_jwt("http://wrong.issuer", "user-viewer", "aks-api", 300),
+        sign_jwt(&issuer, "user-viewer", "wrong-aud", 300),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/v1/status")
+                .header("authorization", format!("Bearer {bad}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    // Curator OIDC user -> 200 write with updated_by audit trail, 403 admin
+    let curator_jwt = sign_jwt(&issuer, "user-curator", "aks-api", 300);
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/subjects/{subj_id}/mappings"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {curator_jwt}"))
+            .body(Body::from(pin_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let exported = registry.export_curated().await.unwrap();
+    let expected_actor = format!("oidc:{issuer}|user-curator");
+    assert_eq!(
+        exported.external_refs[0].updated_by.as_deref(),
+        Some(expected_actor.as_str())
+    );
+
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/admin/ingest/status")
+            .header("authorization", format!("Bearer {curator_jwt}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin static token -> 200 admin
+    let admin_tok = "a".repeat(32);
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/admin/ingest/status")
+            .header("authorization", format!("Bearer {admin_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 }

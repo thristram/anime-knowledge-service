@@ -209,34 +209,43 @@ impl AksService {
 
         if let Some(arc) = &archive {
             let matches = arc.search(query, &req.entity_types, &req.media_types, limit)?;
+            let mut deduped = Vec::new();
+            let mut subj_ids = Vec::new();
+            let mut work_ids = Vec::new();
             for m in matches {
                 if !seen.insert(m.aks_id.clone()) {
                     continue;
                 }
+                if m.entity_type == "SUBJECT" {
+                    subj_ids.push(m.aks_id.clone());
+                } else if m.entity_type == "WORK" {
+                    work_ids.push(m.aks_id.clone());
+                }
+                deduped.push(m);
+            }
+
+            // Single parallel round-trip against RegistryStore (critical for remote Postgres).
+            let (mut reg_refs_map, mut live_subj_map, work_id_map, work_map) = tokio::try_join!(
+                self.registry.get_external_refs_batch(&subj_ids),
+                self.registry.get_live_subjects_batch(&subj_ids),
+                self.registry.get_work_ids_for_subjects_batch(&subj_ids),
+                self.registry.get_works_batch(&work_ids),
+            )?;
+
+            for m in deduped {
                 match m.entity_type.as_str() {
                     "SUBJECT" => {
                         if let Some(mut summary) = arc.get_subject_summary_by_aks_id(&m.aks_id)? {
-                            let reg_refs = self
-                                .registry
-                                .get_external_refs(&m.aks_id)
-                                .await
-                                .unwrap_or_default();
+                            let reg_refs = reg_refs_map.remove(&m.aks_id).unwrap_or_default();
                             summary.external_refs =
                                 Self::merge_external_refs(summary.external_refs, reg_refs);
-                            if let Ok(Some(cached)) =
-                                self.registry.get_live_subject(&m.aks_id).await
-                            {
+                            if let Some(cached) = live_subj_map.remove(&m.aks_id) {
                                 summary.images = cached.value.images;
                             }
-                            summary.work_id = match self
-                                .registry
-                                .get_work_id_for_subject(&m.aks_id)
-                                .await
-                                .unwrap_or(None)
-                            {
-                                Some(wid) => Some(wid),
-                                None => arc.get_work_id_for_subject(&m.aks_id).unwrap_or(None),
-                            };
+                            summary.work_id = work_id_map
+                                .get(&m.aks_id)
+                                .cloned()
+                                .or_else(|| arc.get_work_id_for_subject(&m.aks_id).unwrap_or(None));
                             results.push(SearchHit {
                                 entity_type: "SUBJECT".to_string(),
                                 id: m.aks_id,
@@ -278,16 +287,15 @@ impl AksService {
                         }
                     }
                     "WORK" => {
-                        let work_summary =
-                            match self.registry.get_work(&m.aks_id).await.ok().flatten() {
-                                Some(w) => Some(WorkSummary {
-                                    id: w.id,
-                                    names: w.names,
-                                    first_air_year: w.first_air_year,
-                                    images: w.images,
-                                }),
-                                None => arc.get_work_summary_by_aks_id(&m.aks_id)?,
-                            };
+                        let work_summary = match work_map.get(&m.aks_id) {
+                            Some(w) => Some(WorkSummary {
+                                id: w.id.clone(),
+                                names: w.names.clone(),
+                                first_air_year: w.first_air_year,
+                                images: w.images.clone(),
+                            }),
+                            None => arc.get_work_summary_by_aks_id(&m.aks_id)?,
+                        };
                         if let Some(ws) = work_summary {
                             results.push(SearchHit {
                                 entity_type: "WORK".to_string(),
@@ -560,25 +568,205 @@ impl AksService {
         if req.ids.len() > 200 {
             return Err(AksError::BadRequest("batch ids limit is 200".to_string()));
         }
-        let version = self.snapshots.active_version().await;
-        let mut items = HashMap::new();
-        let mut missing = Vec::new();
-        let mut redirects = HashMap::new();
+        let mut unique_ids = Vec::with_capacity(req.ids.len());
         let mut seen = HashSet::new();
-
         for raw_id in &req.ids {
-            if !seen.insert(raw_id.clone()) {
-                continue;
+            if seen.insert(raw_id.clone()) {
+                unique_ids.push(raw_id.clone());
             }
-            match self.get_subject(raw_id, &req.include, &req.refresh).await {
-                Ok((meta, subj)) => {
-                    if let Some(from) = meta.redirected_from {
-                        redirects.insert(from, subj.id.clone());
+        }
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        if unique_ids.is_empty() {
+            return Ok((
+                self.meta(version, Freshness::Snapshot, None, Vec::new()),
+                BatchSubjectsResponse {
+                    items: HashMap::new(),
+                    missing: Vec::new(),
+                    redirects: HashMap::new(),
+                },
+            ));
+        }
+
+        // Fall back to per-subject live proxy path only when explicitly requesting live/auto refresh.
+        let use_snapshot_fast_path = req.refresh.eq_ignore_ascii_case("snapshot")
+            || req.refresh.eq_ignore_ascii_case("none");
+        if !use_snapshot_fast_path {
+            let mut items = HashMap::new();
+            let mut missing = Vec::new();
+            let mut redirects = HashMap::new();
+            for raw_id in &unique_ids {
+                match self.get_subject(raw_id, &req.include, &req.refresh).await {
+                    Ok((meta, subj)) => {
+                        if let Some(from) = meta.redirected_from {
+                            redirects.insert(from, subj.id.clone());
+                        }
+                        items.insert(subj.id.clone(), subj);
                     }
-                    items.insert(subj.id.clone(), subj);
+                    Err(AksError::NotFound(_)) => missing.push(raw_id.clone()),
+                    Err(e) => return Err(e),
                 }
-                Err(AksError::NotFound(_)) => missing.push(raw_id.clone()),
-                Err(e) => return Err(e),
+            }
+            return Ok((
+                self.meta(version, Freshness::Snapshot, None, Vec::new()),
+                BatchSubjectsResponse {
+                    items,
+                    missing,
+                    redirects,
+                },
+            ));
+        }
+
+        let include_all = req.include.iter().any(|s| s == "*");
+        let want =
+            |name: &str| include_all || req.include.iter().any(|s| s.eq_ignore_ascii_case(name));
+
+        // 1. Resolve all redirects in a single batch query.
+        let redirects = self.registry.resolve_redirects_batch(&unique_ids).await?;
+        let mut canonical_ids = Vec::with_capacity(unique_ids.len());
+        let mut seen_canon = HashSet::new();
+        for raw_id in &unique_ids {
+            let cid = redirects.get(raw_id).unwrap_or(raw_id).clone();
+            if seen_canon.insert(cid.clone()) {
+                canonical_ids.push(cid);
+            }
+        }
+
+        // 2. Fetch all mutable registry overlays in parallel (1 round-trip per table).
+        let want_eps = want("episodes");
+        let empty_eps: Vec<String> = Vec::new();
+        let eps_lookup_ids = if want_eps {
+            canonical_ids.as_slice()
+        } else {
+            empty_eps.as_slice()
+        };
+        let (mut live_subj_map, mut work_id_map, mut ext_refs_map, mut live_eps_map) = tokio::try_join!(
+            self.registry.get_live_subjects_batch(&canonical_ids),
+            self.registry
+                .get_work_ids_for_subjects_batch(&canonical_ids),
+            self.registry.get_external_refs_batch(&canonical_ids),
+            self.registry.get_live_episodes_batch(eps_lookup_ids),
+        )?;
+
+        let mut items: HashMap<String, Subject> = HashMap::with_capacity(canonical_ids.len());
+        let mut missing = Vec::new();
+        let mut work_ids_needed = Vec::new();
+        let mut seen_works = HashSet::new();
+        let want_work = want("work");
+        let want_rels = want("relations");
+        let want_staff = want("staff");
+        let want_chars = want("characters");
+
+        for subject_id in canonical_ids {
+            let cached_live = live_subj_map.remove(&subject_id);
+            let arc_raw = match &archive {
+                Some(arc) => arc.get_subject_by_aks_id(&subject_id)?,
+                None => None,
+            };
+
+            let (mut subject, bgm_id_opt) = match arc_raw {
+                Some(raw) => {
+                    let archive_refs = archive
+                        .as_ref()
+                        .map(|a| a.external_refs_for_bgm(raw.bgm_id))
+                        .unwrap_or_default();
+                    let work_id = work_id_map.remove(&subject_id).or_else(|| {
+                        archive
+                            .as_ref()
+                            .and_then(|a| a.get_work_id_for_subject(&raw.aks_id).ok().flatten())
+                    });
+                    let s = Subject {
+                        id: raw.aks_id,
+                        work_id,
+                        media_type: raw.media_type,
+                        format: raw.format,
+                        names: raw.names,
+                        air_date: raw.air_date,
+                        total_episodes: raw.total_episodes,
+                        duration: raw.duration,
+                        score: raw.score,
+                        rank: raw.rank,
+                        nsfw: raw.nsfw,
+                        summary: raw.summary,
+                        tags: raw.tags,
+                        images: cached_live.as_ref().and_then(|c| c.value.images.clone()),
+                        official_website: raw.official_website,
+                        external_refs: archive_refs,
+                        episodes: None,
+                        relations: None,
+                        staff: None,
+                        characters: None,
+                        work: None,
+                    };
+                    (s, Some(raw.bgm_id))
+                }
+                None => {
+                    let Some(entry) = cached_live else {
+                        missing.push(subject_id);
+                        continue;
+                    };
+                    let bgm_id = entry
+                        .value
+                        .external_refs
+                        .iter()
+                        .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                        .and_then(|r| r.external_id.parse::<i64>().ok());
+                    (entry.value, bgm_id)
+                }
+            };
+
+            let reg_refs = ext_refs_map.remove(&subject_id).unwrap_or_default();
+            subject.external_refs = Self::merge_external_refs(subject.external_refs, reg_refs);
+
+            if want_eps {
+                let mut eps = match &archive {
+                    Some(arc) => arc.get_episodes_for_subject(&subject_id, &[])?,
+                    None => Vec::new(),
+                };
+                if let Some(entry) = live_eps_map.remove(&subject_id) {
+                    if eps.is_empty() && !entry.is_expired() {
+                        eps = entry.value;
+                    }
+                }
+                subject.episodes = Some(eps);
+            }
+            if let (Some(arc), Some(bgm_id)) = (&archive, bgm_id_opt) {
+                if want_rels {
+                    subject.relations = Some(arc.get_subject_relations(bgm_id, 30)?);
+                }
+                if want_staff {
+                    subject.staff = Some(arc.get_subject_staff(bgm_id, 50)?);
+                }
+                if want_chars {
+                    subject.characters = Some(arc.get_subject_characters(bgm_id, 50)?);
+                }
+            }
+            if want_work {
+                if let Some(wid) = &subject.work_id {
+                    if seen_works.insert(wid.clone()) {
+                        work_ids_needed.push(wid.clone());
+                    }
+                }
+            }
+            items.insert(subject.id.clone(), subject);
+        }
+
+        // 3. Batch-fetch any Work overrides in a single round-trip.
+        if want_work && !work_ids_needed.is_empty() {
+            let work_map = self.registry.get_works_batch(&work_ids_needed).await?;
+            for subj in items.values_mut() {
+                if let Some(wid) = &subj.work_id {
+                    if let Some(w) = work_map.get(wid) {
+                        subj.work = Some(WorkSummary {
+                            id: w.id.clone(),
+                            names: w.names.clone(),
+                            first_air_year: w.first_air_year,
+                            images: w.images.clone(),
+                        });
+                    } else if let Some(arc) = &archive {
+                        subj.work = arc.get_work_summary_by_aks_id(wid).ok().flatten();
+                    }
+                }
             }
         }
 
@@ -1211,6 +1399,16 @@ impl AksService {
         raw_subject_id: &str,
         req: &UpsertMappingRequest,
     ) -> AksResult<(ResponseMeta, UpsertMappingResponse)> {
+        self.upsert_subject_mapping_as(raw_subject_id, req, None)
+            .await
+    }
+
+    pub async fn upsert_subject_mapping_as(
+        &self,
+        raw_subject_id: &str,
+        req: &UpsertMappingRequest,
+        actor: Option<&str>,
+    ) -> AksResult<(ResponseMeta, UpsertMappingResponse)> {
         let (subject_id, redirected_from) = self.resolve_canonical_id(raw_subject_id).await;
         let provider = req.provider.trim().to_ascii_lowercase();
         let entity_type = req.entity_type.trim().to_ascii_lowercase();
@@ -1261,7 +1459,7 @@ impl AksService {
             MappingStatus::ManualPinned | MappingStatus::Rejected
         );
         self.registry
-            .upsert_external_ref(&subject_id, &ext_ref, force)
+            .upsert_external_ref_as(&subject_id, &ext_ref, force, actor)
             .await?;
 
         let archive = self.snapshots.current().await;
@@ -1495,6 +1693,15 @@ impl AksService {
         work_id: &str,
         req: &UpsertWorkRequest,
     ) -> AksResult<(ResponseMeta, Work)> {
+        self.upsert_work_as(work_id, req, None).await
+    }
+
+    pub async fn upsert_work_as(
+        &self,
+        work_id: &str,
+        req: &UpsertWorkRequest,
+        actor: Option<&str>,
+    ) -> AksResult<(ResponseMeta, Work)> {
         if req.member_subject_ids.is_empty() {
             return Err(AksError::BadRequest(
                 "memberSubjectIds must not be empty".to_string(),
@@ -1563,7 +1770,7 @@ impl AksService {
             images: None,
             members,
         };
-        self.registry.save_work(&work).await?;
+        self.registry.save_work_as(&work, actor).await?;
 
         Ok((
             self.meta(
@@ -1581,6 +1788,15 @@ impl AksService {
         char_id: &str,
         req: &PinCharacterPrimaryWorkRequest,
     ) -> AksResult<(ResponseMeta, PinCharacterPrimaryWorkResponse)> {
+        self.pin_character_primary_work_as(char_id, req, None).await
+    }
+
+    pub async fn pin_character_primary_work_as(
+        &self,
+        char_id: &str,
+        req: &PinCharacterPrimaryWorkRequest,
+        actor: Option<&str>,
+    ) -> AksResult<(ResponseMeta, PinCharacterPrimaryWorkResponse)> {
         let archive = self
             .snapshots
             .current()
@@ -1592,7 +1808,7 @@ impl AksService {
 
         let status_str = req.status.as_str();
         self.registry
-            .upsert_character_work_pin(&summary.id, &req.work_id, status_str)
+            .upsert_character_work_pin_as(&summary.id, &req.work_id, status_str, actor)
             .await?;
 
         let primary_work = if req.status == MappingStatus::ManualPinned {

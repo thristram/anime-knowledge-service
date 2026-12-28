@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -222,10 +223,24 @@ pub trait RegistryStore: Send + Sync {
     ) -> Result<Option<String>>;
     async fn upsert_external_ref(&self, aks_id: &str, r: &ExternalRef, force: bool)
         -> Result<bool>;
+    async fn upsert_external_ref_as(
+        &self,
+        aks_id: &str,
+        r: &ExternalRef,
+        force: bool,
+        updated_by: Option<&str>,
+    ) -> Result<bool> {
+        let _ = updated_by;
+        self.upsert_external_ref(aks_id, r, force).await
+    }
 
     async fn get_work(&self, work_id: &str) -> Result<Option<Work>>;
     async fn get_work_id_for_subject(&self, subject_id: &str) -> Result<Option<String>>;
     async fn save_work(&self, work: &Work) -> Result<()>;
+    async fn save_work_as(&self, work: &Work, updated_by: Option<&str>) -> Result<()> {
+        let _ = updated_by;
+        self.save_work(work).await
+    }
 
     async fn get_character_work_pin(&self, character_id: &str) -> Result<Option<(String, String)>>;
     async fn upsert_character_work_pin(
@@ -234,6 +249,17 @@ pub trait RegistryStore: Send + Sync {
         work_id: &str,
         status: &str,
     ) -> Result<()>;
+    async fn upsert_character_work_pin_as(
+        &self,
+        character_id: &str,
+        work_id: &str,
+        status: &str,
+        updated_by: Option<&str>,
+    ) -> Result<()> {
+        let _ = updated_by;
+        self.upsert_character_work_pin(character_id, work_id, status)
+            .await
+    }
 
     async fn get_live_subject(&self, aks_id: &str) -> Result<Option<CachedEntry<Subject>>>;
     async fn put_live_subject(&self, subject: &Subject, ttl_secs: i64) -> Result<()>;
@@ -257,6 +283,79 @@ pub trait RegistryStore: Send + Sync {
 
     async fn export_curated(&self) -> Result<RegistryExport>;
     async fn import_curated(&self, bundle: &RegistryExport, force: bool) -> Result<ImportSummary>;
+
+    async fn resolve_redirects_batch(&self, aks_ids: &[String]) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        for id in aks_ids {
+            if let Some(target) = self.resolve_redirect(id).await? {
+                out.insert(id.clone(), target);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_external_refs_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ExternalRef>>> {
+        let mut out = HashMap::new();
+        for id in aks_ids {
+            let refs = self.get_external_refs(id).await?;
+            if !refs.is_empty() {
+                out.insert(id.clone(), refs);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_work_ids_for_subjects_batch(
+        &self,
+        subject_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        for id in subject_ids {
+            if let Some(wid) = self.get_work_id_for_subject(id).await? {
+                out.insert(id.clone(), wid);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_works_batch(&self, work_ids: &[String]) -> Result<HashMap<String, Work>> {
+        let mut out = HashMap::new();
+        for id in work_ids {
+            if let Some(w) = self.get_work(id).await? {
+                out.insert(id.clone(), w);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_live_subjects_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, CachedEntry<Subject>>> {
+        let mut out = HashMap::new();
+        for id in aks_ids {
+            if let Some(entry) = self.get_live_subject(id).await? {
+                out.insert(id.clone(), entry);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_live_episodes_batch(
+        &self,
+        subject_ids: &[String],
+    ) -> Result<HashMap<String, CachedEntry<Vec<Episode>>>> {
+        let mut out = HashMap::new();
+        for id in subject_ids {
+            if let Some(entry) = self.get_live_episodes(id).await? {
+                out.insert(id.clone(), entry);
+            }
+        }
+        Ok(out)
+    }
 }
 
 pub struct SqliteRegistryStore {
@@ -420,6 +519,16 @@ impl RegistryStore for SqliteRegistryStore {
         r: &ExternalRef,
         force: bool,
     ) -> Result<bool> {
+        self.upsert_external_ref_as(aks_id, r, force, None).await
+    }
+
+    async fn upsert_external_ref_as(
+        &self,
+        aks_id: &str,
+        r: &ExternalRef,
+        force: bool,
+        updated_by: Option<&str>,
+    ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let existing: Option<(String, String)> = conn
             .query_row(
@@ -458,8 +567,8 @@ impl RegistryStore for SqliteRegistryStore {
         conn.execute(
             "INSERT INTO external_refs (
                 aks_id, provider, entity_type, external_id, mapping_status, confidence,
-                season_number, episode_offset, meta_json, source, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                season_number, episode_offset, meta_json, source, updated_by, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(aks_id, provider, entity_type) DO UPDATE SET
                 external_id = excluded.external_id,
                 mapping_status = excluded.mapping_status,
@@ -468,6 +577,7 @@ impl RegistryStore for SqliteRegistryStore {
                 episode_offset = COALESCE(excluded.episode_offset, external_refs.episode_offset),
                 meta_json = COALESCE(excluded.meta_json, external_refs.meta_json),
                 source = excluded.source,
+                updated_by = COALESCE(excluded.updated_by, external_refs.updated_by),
                 updated_at = excluded.updated_at",
             params![
                 aks_id,
@@ -480,6 +590,7 @@ impl RegistryStore for SqliteRegistryStore {
                 r.episode_offset,
                 meta_json,
                 source,
+                updated_by,
                 now
             ],
         )?;
@@ -510,13 +621,20 @@ impl RegistryStore for SqliteRegistryStore {
     }
 
     async fn save_work(&self, work: &Work) -> Result<()> {
+        self.save_work_as(work, None).await
+    }
+
+    async fn save_work_as(&self, work: &Work, updated_by: Option<&str>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         let payload = serde_json::to_string(work)?;
         conn.execute(
-            "INSERT INTO works (aks_work_id, payload_json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(aks_work_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
-            params![work.id, payload, now],
+            "INSERT INTO works (aks_work_id, payload_json, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(aks_work_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_by = COALESCE(excluded.updated_by, works.updated_by),
+                updated_at = excluded.updated_at",
+            params![work.id, payload, updated_by, now],
         )?;
         conn.execute(
             "DELETE FROM work_members WHERE aks_work_id = ?1",
@@ -719,16 +837,28 @@ impl RegistryStore for SqliteRegistryStore {
         work_id: &str,
         status: &str,
     ) -> Result<()> {
+        self.upsert_character_work_pin_as(character_id, work_id, status, None)
+            .await
+    }
+
+    async fn upsert_character_work_pin_as(
+        &self,
+        character_id: &str,
+        work_id: &str,
+        status: &str,
+        updated_by: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(character_aks_id) DO UPDATE SET
                 work_aks_id = excluded.work_aks_id,
                 status = excluded.status,
+                updated_by = COALESCE(excluded.updated_by, character_work_pins.updated_by),
                 updated_at = excluded.updated_at",
-            params![character_id, work_id, status, now],
+            params![character_id, work_id, status, updated_by, now],
         )?;
         Ok(())
     }
@@ -926,6 +1056,22 @@ mod tests {
             dispatched.resolve_redirect("aks_subj_old").await.unwrap(),
             Some("aks_subj_1".to_string())
         );
+
+        let batch_refs = dispatched
+            .get_external_refs_batch(&["aks_subj_1".to_string(), "aks_subj_missing".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(batch_refs.get("aks_subj_1").unwrap().len(), 1);
+        assert!(!batch_refs.contains_key("aks_subj_missing"));
+        let batch_redir = dispatched
+            .resolve_redirects_batch(&["aks_subj_old".to_string(), "aks_subj_1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            batch_redir.get("aks_subj_old").map(String::as_str),
+            Some("aks_subj_1")
+        );
+        assert!(!batch_redir.contains_key("aks_subj_1"));
 
         let bad = open_registry_store(Some("mysql://invalid"), &tmp.path().join("r.db")).await;
         assert!(bad.is_err());

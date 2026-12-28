@@ -15,6 +15,42 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## BL-5 — Cloud-Native `AnimeHostService` Generic OIDC Auth & Deployment *(Implemented)*
+
+> **Status**: Implemented in `AnimeHostService` (`models/IdentityLink.js`, `middleware/oidcAuth.js`, `models/Collection.js`, `lib/data_manager/CustomerCollectionManager.js`, `routes/collection.js`, `server.js`, `Dockerfile`, `deploy/render.example.yaml`). See [ADR 0007](adr/0007-three-tier-auth-and-generic-oidc.md).
+
+- Added generic OIDC JWT verification using `jose` (`createRemoteJWKSet` + `jwtVerify`, `EdDSA`/`RS256`/`ES256`, discovery fallback).
+- Added `identity_links` collection mapping `(issuer, subject)` → stable `customerId` + `OIDC_BOOTSTRAP_LINKS` to preserve existing `60000215` history with zero rewrite.
+- Added `GET /api/me`, `DEV_BYPASS_CUSTOMER_ID` local dev mode, `Dockerfile`, `.dockerignore`, `.env.example`, and `deploy/render.example.yaml`.
+- Verified with ephemeral Ed25519 Mock OIDC discovery/JWKS integration test (`scripts/oidc-auth.test.mjs`).
+
+---
+
+## BL-6b — `AnimeReactDownloadHelper` Generic OIDC Login & JWT Forwarding *(Implemented)*
+
+> **Status**: Implemented in `AnimeReactDownloadHelper` (`src/server/auth/*`, `src/app/api/auth/*`, `src/app/api/ahs/[...path]/route.js`, `src/app/api/aks/*`, `src/lib/HTTPClient.js`, `src/AppContext.js`, `src/app/page.js`). See [ADR 0007](adr/0007-three-tier-auth-and-generic-oidc.md).
+
+- Integrated `openid-client` v6 (PKCE `S256` + `state` + `nonce`, `client_secret_post` compatibility) with `jose` encrypted HttpOnly JWE cookies (`adh_session` / `adh_oidc_tx`).
+- Removed hardcoded `Customer-Id: 60000215` and direct browser calls to `localhost:3008`; all browser traffic routes through same-origin `/api/ahs/*` and `/api/aks/*` BFFs.
+- Forwarded the user's bearer JWT server-side to both cloud AHS and cloud AKS (zero tokens returned to browser JS).
+- Added Sign-In screen and sidebar account footer/Sign-Out button while keeping seamless Local Dev Mode when OIDC env vars are unset.
+- Verified with `scripts/oidc-session.test.mjs`, `eslint` (0 errors), and `next build --turbopack`.
+
+---
+
+## BL-7 — AKS 3-Tier Auth Layering & Generic OIDC Support *(Implemented)*
+
+> **Status**: Implemented in `anime-knowledge-service` (`src/auth.rs`, `src/config.rs`, `src/error.rs`, `src/api.rs`, `src/service.rs`, `src/db/registry.rs`, `src/db/postgres_registry.rs`). See [ADR 0007](adr/0007-three-tier-auth-and-generic-oidc.md).
+
+- Added pure-Rust `jsonwebtoken` (ring backend) OIDC JWT verification with JWKS caching + key-rotation refresh.
+- Implemented 3-tier authorization (`Read` / `Write` / `Admin`) across static tokens (`AKS_READ_TOKEN`, `AKS_WRITE_TOKEN`, `AKS_ADMIN_TOKEN`, legacy `AKS_AUTH_TOKEN`) and generic OIDC (`AKS_CURATOR_SUBS`, `AKS_ADMIN_SUBS`, `scope: aks:write`, `role: admin`).
+- Protected `POST /mcp` behind Tier 1 (`Read`) auth whenever auth is enabled.
+- Clamped live upstream `fallback=live` / `refresh=live|auto` to snapshot for Read-tier callers.
+- Plumbed `updated_by` audit tracking into SQLite and Postgres `registry` mutations.
+- Verified with `bl7_three_tier_auth_oidc_jwks_and_mcp_protection` integration test against an ephemeral Ed25519 Mock OIDC server.
+
+---
+
 ## BL-2 — Materialized `Work` Aggregation & `Character -> Work` Attribution *(Implemented)*
 
 > **Status**: Implemented in schema v2 (`src/db/archive.rs`, `src/ingest/bangumi.rs`, `src/db/registry.rs`, `src/service.rs`, `src/api.rs`, `src/mcp.rs`). See [ADR 0004](adr/0004-offline-work-materialization-and-character-attribution.md).

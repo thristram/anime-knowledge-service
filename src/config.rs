@@ -115,11 +115,60 @@ impl ProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AuthConfig {
+    pub legacy_auth_token: Option<String>,
+    pub read_token: Option<String>,
+    pub write_token: Option<String>,
+    pub admin_token: Option<String>,
+    pub oidc_issuer: Option<String>,
+    pub oidc_jwks_uri: Option<String>,
+    pub oidc_audience: Option<String>,
+    pub curator_identities: Vec<String>,
+    pub admin_identities: Vec<String>,
+}
+
+impl AuthConfig {
+    pub fn from_env() -> Self {
+        Self {
+            legacy_auth_token: env_non_empty("AKS_AUTH_TOKEN"),
+            read_token: env_non_empty("AKS_READ_TOKEN"),
+            write_token: env_non_empty("AKS_WRITE_TOKEN"),
+            admin_token: env_non_empty("AKS_ADMIN_TOKEN"),
+            oidc_issuer: env_non_empty("OIDC_ISSUER").map(|s| s.trim_end_matches('/').to_string()),
+            oidc_jwks_uri: env_non_empty("OIDC_JWKS_URI"),
+            oidc_audience: env_non_empty("OIDC_AUDIENCE"),
+            curator_identities: env_csv("AKS_CURATOR_SUBS"),
+            admin_identities: env_csv("AKS_ADMIN_SUBS"),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.legacy_auth_token.is_some()
+            || self.read_token.is_some()
+            || self.write_token.is_some()
+            || self.admin_token.is_some()
+            || self.oidc_issuer.is_some()
+    }
+
+    pub fn has_strong_static_token(&self) -> bool {
+        [
+            &self.legacy_auth_token,
+            &self.read_token,
+            &self.write_token,
+            &self.admin_token,
+        ]
+        .iter()
+        .any(|opt| opt.as_deref().map(|t| t.len() >= 32).unwrap_or(false))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub auth_token: Option<String>,
+    pub auth: AuthConfig,
     pub data_root: PathBuf,
     pub registry_db_url: Option<String>,
     pub max_body_bytes: usize,
@@ -135,7 +184,8 @@ impl AppConfig {
     pub fn from_env() -> Result<Self> {
         let host = env_or("AKS_HOST", "127.0.0.1");
         let port = env_parse("AKS_PORT", 4320u16);
-        let auth_token = env_non_empty("AKS_AUTH_TOKEN");
+        let auth = AuthConfig::from_env();
+        let auth_token = auth.legacy_auth_token.clone();
         let data_root = PathBuf::from(env_or("AKS_DATA_ROOT", "./data"));
         let registry_db_url = env_non_empty("REGISTRY_DB_URL");
         let max_body_bytes = env_parse("AKS_MAX_BODY_BYTES", 2 * 1024 * 1024usize);
@@ -156,6 +206,7 @@ impl AppConfig {
             host,
             port,
             auth_token,
+            auth,
             data_root,
             registry_db_url,
             max_body_bytes,
@@ -170,12 +221,17 @@ impl AppConfig {
 
     pub fn validate_for_serve(&self) -> Result<()> {
         if !is_loopback_host(&self.host) {
-            match &self.auth_token {
-                Some(tok) if tok.len() >= 32 => {}
-                _ => bail!(
-                    "AKS_AUTH_TOKEN (minimum 32 characters) is mandatory when binding to non-loopback host '{}'",
+            let has_oidc = self.auth.oidc_issuer.is_some();
+            let has_legacy = self
+                .auth_token
+                .as_deref()
+                .map(|t| t.len() >= 32)
+                .unwrap_or(false);
+            if !has_oidc && !has_legacy && !self.auth.has_strong_static_token() {
+                bail!(
+                    "Non-loopback host '{}' requires OIDC_ISSUER or at least one static token (AKS_AUTH_TOKEN / AKS_READ_TOKEN / AKS_WRITE_TOKEN / AKS_ADMIN_TOKEN, min 32 chars)",
                     self.host
-                ),
+                );
             }
         }
         if self.snapshot_source == SnapshotSourceMode::R2 && self.r2.is_none() {
@@ -219,6 +275,18 @@ fn env_non_empty(key: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn env_csv(key: &str) -> Vec<String> {
+    env_non_empty(key)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn env_or(key: &str, default: &str) -> String {
