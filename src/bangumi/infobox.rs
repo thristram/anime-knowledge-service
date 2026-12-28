@@ -308,16 +308,12 @@ pub fn parse_broadcast_time(raw: &str) -> Option<String> {
     let bytes = normalized.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b':' && i >= 1 && i + 1 < bytes.len() {
-            let h_start = normalized[..i]
-                .rfind(|c: char| !c.is_ascii_digit())
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            let h_str = &normalized[h_start..i];
-            let m_end = normalized[i + 1..]
-                .find(|c: char| !c.is_ascii_digit())
-                .map(|p| i + 1 + p)
-                .unwrap_or(normalized.len());
-            let m_str = &normalized[i + 1..m_end];
+            let before = &normalized[..i];
+            let h_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let h_str = &before[h_start..];
+            let after = &normalized[i + 1..];
+            let m_len = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let m_str = &after[..m_len];
             if !h_str.is_empty() && h_str.len() <= 2 && m_str.len() == 2 {
                 if let (Ok(h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) {
                     if h <= 29 && m <= 59 {
@@ -349,6 +345,19 @@ mod tests {
         assert_eq!(parsed.broadcast_time.as_deref(), Some("23:30"));
         assert_eq!(parsed.tv_station.as_deref(), Some("TOKYO MX"));
         assert_eq!(parsed.origin_country_hint.as_deref(), Some("日本"));
+        assert_eq!(
+            parse_broadcast_time("毎週日曜朝9:00").as_deref(),
+            Some("09:00")
+        );
+        assert_eq!(
+            parse_broadcast_time("早上9：30分").as_deref(),
+            Some("09:30")
+        );
+        assert_eq!(
+            parse_broadcast_time("深夜25点05分").as_deref(),
+            Some("25:05")
+        );
+        assert_eq!(parse_broadcast_time("朝:分"), None);
     }
 
     #[test]

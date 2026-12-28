@@ -52,8 +52,8 @@ pub fn clamp_cutoff_day(day: u32) -> u32 {
 
 pub fn parse_ymd(raw: &str) -> Option<NaiveDate> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10 {
-        if let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
+    if let Some(prefix) = trimmed.get(..10) {
+        if let Ok(d) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
             return Some(d);
         }
     }
@@ -802,5 +802,6 @@ mod tests {
             10,
         );
         assert!(matches_schedule_query(&cn, "TV", false, &q).is_none());
+        assert_eq!(parse_ymd("2026年1月1日"), None);
     }
 }
