@@ -19,6 +19,7 @@ Previously, `AnimeReactDownloadHelper` computed `xxxx年x月新番` client-side 
    - `06/cutoff..=09/(cutoff-1)` → `07`
    - `09/cutoff..=12/(cutoff-1)` → `10`
    - Changing the cutoff requires updating one env var and rebuilding the snapshot — zero code changes.
+   - **Finale grace window (`END_SEASON_GRACE_DAYS = 21`)**: `endSeason` uses pure calendar quarters shifted back by 21 days (NOT the early-premiere cutoff), clamped to `>= debutSeason`. Normal single-cour shows ending in late Mar/Jun/Sep/Dec or spilling up to ~3 weeks into the next month due to late starts/delays stay `SINGLE_COUR` (no false `CROSS_SEASON`).
 
 2. **First-class `Subject.broadcast` object (`BroadcastInfo`)**:
    - Added to both `Subject` and `SubjectSummary` (without polluting Bangumi community `tags`).

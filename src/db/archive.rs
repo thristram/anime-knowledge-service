@@ -139,7 +139,9 @@ CREATE TABLE IF NOT EXISTS community_mappings (
     anilist_id INTEGER,
     anidb_id INTEGER,
     tmdb_id INTEGER,
-    tmdb_type TEXT
+    tmdb_type TEXT,
+    tmdb_season INTEGER,
+    tmdb_episode_offset INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_comm_mal ON community_mappings(mal_id) WHERE mal_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_comm_anilist ON community_mappings(anilist_id) WHERE anilist_id IS NOT NULL;
@@ -296,6 +298,8 @@ pub struct CommunityMappingRow {
     pub anidb_id: Option<i64>,
     pub tmdb_id: Option<i64>,
     pub tmdb_type: Option<String>,
+    pub tmdb_season: Option<i64>,
+    pub tmdb_episode_offset: Option<i64>,
 }
 
 pub struct ArchiveDb {
@@ -304,6 +308,7 @@ pub struct ArchiveDb {
     pub counts: ArchiveCounts,
     pub person_characters_available: bool,
     pub has_schedule_meta: bool,
+    pub has_community_tmdb_season: bool,
     pub season_cutoff_day: u32,
     conn: Mutex<Connection>,
 }
@@ -367,12 +372,27 @@ impl ArchiveDb {
             .map(|d| d.clamp(1, 25))
             .unwrap_or(DEFAULT_SEASON_CUTOFF_DAY);
 
+        let has_community_tmdb_season: bool = conn
+            .prepare("PRAGMA table_info(community_mappings)")
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for col in rows {
+                    if col? == "tmdb_season" {
+                        found = true;
+                    }
+                }
+                Ok(found)
+            })
+            .unwrap_or(false);
+
         Ok(Self {
             path: path.to_path_buf(),
             version,
             counts,
             person_characters_available,
             has_schedule_meta,
+            has_community_tmdb_season,
             season_cutoff_day,
             conn: Mutex::new(conn),
         })
@@ -709,23 +729,47 @@ impl ArchiveDb {
 
     pub fn get_community_mapping(&self, bgm_id: i64) -> Result<Option<CommunityMappingRow>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type
-                 FROM community_mappings WHERE bgm_id = ?1",
-                params![bgm_id],
-                |r| {
-                    Ok(CommunityMappingRow {
-                        bgm_id: r.get(0)?,
-                        mal_id: r.get(1)?,
-                        anilist_id: r.get(2)?,
-                        anidb_id: r.get(3)?,
-                        tmdb_id: r.get(4)?,
-                        tmdb_type: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?)
+        if self.has_community_tmdb_season {
+            Ok(conn
+                .query_row(
+                    "SELECT bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type, tmdb_season, tmdb_episode_offset
+                     FROM community_mappings WHERE bgm_id = ?1",
+                    params![bgm_id],
+                    |r| {
+                        Ok(CommunityMappingRow {
+                            bgm_id: r.get(0)?,
+                            mal_id: r.get(1)?,
+                            anilist_id: r.get(2)?,
+                            anidb_id: r.get(3)?,
+                            tmdb_id: r.get(4)?,
+                            tmdb_type: r.get(5)?,
+                            tmdb_season: r.get(6)?,
+                            tmdb_episode_offset: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?)
+        } else {
+            Ok(conn
+                .query_row(
+                    "SELECT bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type
+                     FROM community_mappings WHERE bgm_id = ?1",
+                    params![bgm_id],
+                    |r| {
+                        Ok(CommunityMappingRow {
+                            bgm_id: r.get(0)?,
+                            mal_id: r.get(1)?,
+                            anilist_id: r.get(2)?,
+                            anidb_id: r.get(3)?,
+                            tmdb_id: r.get(4)?,
+                            tmdb_type: r.get(5)?,
+                            tmdb_season: None,
+                            tmdb_episode_offset: None,
+                        })
+                    },
+                )
+                .optional()?)
+        }
     }
 
     pub fn find_bgm_id_by_community_ref(
@@ -2059,8 +2103,8 @@ impl ArchiveDb {
                     url: build_external_url("tmdb", &et, &tmdb.to_string()),
                     mapping_status: MappingStatus::AutoVerified,
                     confidence: 0.9,
-                    season_number: None,
-                    episode_offset: None,
+                    season_number: cm.tmdb_season,
+                    episode_offset: cm.tmdb_episode_offset,
                     meta: None,
                     source: Some("COMMUNITY_MAPPING".to_string()),
                 });

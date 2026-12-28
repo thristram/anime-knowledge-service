@@ -762,32 +762,43 @@ pub fn build_archive_db_with_cutoff(
         tx.commit()?;
     }
 
-    // 6. Optional Fribb anime-lists community mapping file
+    // 6. Optional community mapping file (supports Rhilip/BangumiExtLinker and legacy Fribb format)
     if let Some(map_path) = mappings_json_path {
         if map_path.is_file() {
             let content = std::fs::read_to_string(map_path)?;
             let entries: Vec<Value> = serde_json::from_str(&content).with_context(|| {
-                format!("Invalid Fribb mappings JSON at {}", map_path.display())
+                format!("Invalid community mappings JSON at {}", map_path.display())
             })?;
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO community_mappings (bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT OR REPLACE INTO community_mappings (
+                    bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type, tmdb_season, tmdb_episode_offset
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             )?;
             let mut inserted = 0usize;
             for entry in &entries {
                 let Some(obj) = entry.as_object() else {
                     continue;
                 };
-                let Some(bgm_id) = extract_optional_i64(obj.get("bangumi_id")) else {
+                let Some(bgm_id) = extract_optional_i64(obj.get("bgm_id"))
+                    .or_else(|| extract_optional_i64(obj.get("bangumi_id")))
+                else {
                     continue;
                 };
                 let mal_id = extract_optional_i64(obj.get("mal_id"));
                 let anilist_id = extract_optional_i64(obj.get("anilist_id"));
                 let anidb_id = extract_optional_i64(obj.get("anidb_id"));
-                let (tmdb_id, tmdb_type) = extract_fribb_tmdb(entry);
+                let (tmdb_id, tmdb_type, tmdb_season, tmdb_episode_offset) =
+                    extract_community_tmdb(entry);
                 stmt.execute(params![
-                    bgm_id, mal_id, anilist_id, anidb_id, tmdb_id, tmdb_type
+                    bgm_id,
+                    mal_id,
+                    anilist_id,
+                    anidb_id,
+                    tmdb_id,
+                    tmdb_type,
+                    tmdb_season,
+                    tmdb_episode_offset
                 ])?;
                 inserted += 1;
             }
@@ -796,7 +807,7 @@ pub fn build_archive_db_with_cutoff(
             tracing::info!(
                 total_entries = entries.len(),
                 mapped_bangumi = inserted,
-                "Processed Fribb community mappings"
+                "Processed community mappings"
             );
         }
     }
@@ -846,6 +857,68 @@ fn extract_optional_i64(val: Option<&Value>) -> Option<i64> {
         Value::Array(arr) => arr.iter().find_map(|item| extract_optional_i64(Some(item))),
         _ => None,
     }
+}
+
+/// Parse a `BangumiExtLinker` TMDB path such as:
+/// - `"tv/95479/season/1"` -> `(Some(95479), Some("tv"), Some(1), None)`
+/// - `"tv/203737/season/1/episode/12"` -> `(Some(203737), Some("tv"), Some(1), Some(11))`
+/// - `"movie/533514"` -> `(Some(533514), Some("movie"), None, None)`
+fn parse_ext_linker_tmdb_path(
+    raw: &str,
+) -> (Option<i64>, Option<&'static str>, Option<i64>, Option<i64>) {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return (None, None, None, None);
+    }
+    let kind = match parts[0].to_ascii_lowercase().as_str() {
+        "tv" => "tv",
+        "movie" => "movie",
+        _ => return (None, None, None, None),
+    };
+    let Ok(id) = parts[1].parse::<i64>() else {
+        return (None, None, None, None);
+    };
+    if id <= 0 {
+        return (None, None, None, None);
+    }
+    let mut season: Option<i64> = None;
+    let mut episode_offset: Option<i64> = None;
+    let mut i = 2;
+    while i + 1 < parts.len() {
+        match parts[i].to_ascii_lowercase().as_str() {
+            "season" => {
+                if let Ok(s) = parts[i + 1].parse::<i64>() {
+                    if s >= 0 {
+                        season = Some(s);
+                    }
+                }
+            }
+            "episode" => {
+                if let Ok(ep) = parts[i + 1].parse::<i64>() {
+                    if ep > 1 {
+                        episode_offset = Some(ep - 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+    (Some(id), Some(kind), season, episode_offset)
+}
+
+fn extract_community_tmdb(
+    row: &Value,
+) -> (Option<i64>, Option<&'static str>, Option<i64>, Option<i64>) {
+    if let Some(Value::String(path)) = row.get("tmdb_id") {
+        let parsed = parse_ext_linker_tmdb_path(path);
+        if parsed.0.is_some() {
+            return parsed;
+        }
+    }
+    let (id, kind) = extract_fribb_tmdb(row);
+    (id, kind, None, None)
 }
 
 fn extract_fribb_tmdb(row: &Value) -> (Option<i64>, Option<&'static str>) {
@@ -1575,7 +1648,10 @@ fn materialize_anime_schedule_meta(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_fribb_tmdb, extract_optional_i64, select_latest_bangumi_asset};
+    use super::{
+        extract_community_tmdb, extract_fribb_tmdb, extract_optional_i64,
+        select_latest_bangumi_asset,
+    };
     use serde_json::json;
 
     #[test]
@@ -1653,6 +1729,33 @@ mod tests {
         assert_eq!(
             extract_optional_i64(scalar_movie.get("bangumi_id")),
             Some(294993)
+        );
+    }
+
+    #[test]
+    fn test_extract_community_tmdb_parses_bangumi_ext_linker_paths() {
+        let jjk_s1 = json!({ "bgm_id": "294993", "tmdb_id": "tv/95479/season/1" });
+        assert_eq!(
+            extract_community_tmdb(&jjk_s1),
+            (Some(95479), Some("tv"), Some(1), None)
+        );
+
+        let oshi_s1 = json!({ "bgm_id": "386809", "tmdb_id": "tv/203737/season/1" });
+        assert_eq!(
+            extract_community_tmdb(&oshi_s1),
+            (Some(203737), Some("tv"), Some(1), None)
+        );
+
+        let oshi_s2 = json!({ "bgm_id": "443428", "tmdb_id": "tv/203737/season/1/episode/12" });
+        assert_eq!(
+            extract_community_tmdb(&oshi_s2),
+            (Some(203737), Some("tv"), Some(1), Some(11))
+        );
+
+        let movie = json!({ "bgm_id": "331752", "tmdb_id": "movie/810693" });
+        assert_eq!(
+            extract_community_tmdb(&movie),
+            (Some(810693), Some("movie"), None, None)
         );
     }
 }

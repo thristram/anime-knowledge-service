@@ -203,10 +203,12 @@ impl AppConfig {
             "BANGUMI_ARCHIVE_RELEASE_URL",
             "https://api.github.com/repos/bangumi/Archive/releases/latest",
         );
-        let fribb_anime_lists_url = env_or(
-            "FRIBB_ANIME_LISTS_URL",
-            "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
-        );
+        let fribb_anime_lists_url = env_non_empty("COMMUNITY_MAPPINGS_URL").unwrap_or_else(|| {
+            env_or(
+                "FRIBB_ANIME_LISTS_URL",
+                "https://rhilip.github.io/BangumiExtLinker/data/anime_map.json",
+            )
+        });
         let r2 = R2Config::from_env();
         let providers = ProviderConfig::from_env();
 

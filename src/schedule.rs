@@ -5,6 +5,7 @@ use chrono::{Datelike, Duration, NaiveDate, Utc};
 use crate::models::{AnimeScheduleRequest, BroadcastInfo, TagCount};
 
 pub const DEFAULT_SEASON_CUTOFF_DAY: u32 = 10;
+pub const END_SEASON_GRACE_DAYS: i64 = 21;
 pub const MAX_AIRING_SEASONS_BEFORE_TRUNCATE: usize = 8;
 pub const TRUNCATED_AIRING_SEASONS_KEEP: usize = 4;
 
@@ -88,6 +89,24 @@ pub fn season_for_date(date: NaiveDate, cutoff_day: u32) -> String {
         _ => (y, 1),
     };
     format!("{sy:04}-{sm:02}")
+}
+
+/// Map a show's finale date to its final broadcast cour using pure calendar quarters
+/// with a grace window (`END_SEASON_GRACE_DAYS`, default 21 days).
+///
+/// Unlike `season_for_date`, this must NOT apply the early-premiere cutoff shift:
+/// normal single-cour shows ending in late Mar/Jun/Sep/Dec—or spilling up to ~3 weeks
+/// into the next month due to late premieres or broadcast delays—belong to their debut cour.
+pub fn end_season_for_date(date: NaiveDate) -> String {
+    let adjusted = date - Duration::days(END_SEASON_GRACE_DAYS);
+    let y = adjusted.year();
+    let m = match adjusted.month() {
+        1..=3 => 1,
+        4..=6 => 4,
+        7..=9 => 7,
+        _ => 10,
+    };
+    format!("{y:04}-{m:02}")
 }
 
 pub fn current_season(cutoff_day: u32) -> String {
@@ -341,10 +360,13 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
     let (end_date, end_season) = if is_ongoing {
         (None, None)
     } else if let Some(ed) = estimated_end_date {
-        (
-            Some(ed.format("%Y-%m-%d").to_string()),
-            Some(season_for_date(ed, cutoff)),
-        )
+        let mut es = end_season_for_date(ed);
+        if let Some(debut) = &debut_season {
+            if matches!((season_ord(&es), season_ord(debut)), (Some(eo), Some(do_)) if eo < do_) {
+                es = debut.clone();
+            }
+        }
+        (Some(ed.format("%Y-%m-%d").to_string()), Some(es))
     } else {
         (None, None)
     };
@@ -803,5 +825,89 @@ mod tests {
         );
         assert!(matches_schedule_query(&cn, "TV", false, &q).is_none());
         assert_eq!(parse_ymd("2026年1月1日"), None);
+    }
+
+    #[test]
+    fn test_single_cour_finale_and_delay_grace_window() {
+        let make = |name, air_date, eps| {
+            compute_broadcast_info(
+                &BroadcastComputeInput {
+                    name,
+                    name_cn: None,
+                    tags: &[],
+                    air_date: Some(air_date),
+                    max_episode_air_date: None,
+                    total_episodes: Some(eps),
+                    broadcast_weekday_hint: None,
+                    broadcast_time_hint: None,
+                    tv_station_hint: None,
+                    country_hint: None,
+                },
+                10,
+            )
+        };
+
+        // Oshi no Ko S1: 2023-04-12 .. 2023-06-21 (11 eps) -> SINGLE_COUR
+        let oshi_s1 = make("【推しの子】", "2023-04-12", 11);
+        assert_eq!(oshi_s1.debut_season.as_deref(), Some("2023-04"));
+        assert_eq!(oshi_s1.end_season.as_deref(), Some("2023-04"));
+        assert_eq!(oshi_s1.airing_seasons, vec!["2023-04"]);
+        assert_eq!(oshi_s1.cour_count, Some(1));
+        assert_eq!(oshi_s1.run_type, "SINGLE_COUR");
+        assert!(!oshi_s1.schedule_tags.contains(&"CROSS_SEASON".to_string()));
+
+        // Oshi no Ko S2: 2024-07-03 .. 2024-09-25 (13 eps) -> SINGLE_COUR
+        let oshi_s2 = make("【推しの子】 第2期", "2024-07-03", 13);
+        assert_eq!(oshi_s2.debut_season.as_deref(), Some("2024-07"));
+        assert_eq!(oshi_s2.end_season.as_deref(), Some("2024-07"));
+        assert_eq!(oshi_s2.airing_seasons, vec!["2024-07"]);
+        assert_eq!(oshi_s2.cour_count, Some(1));
+        assert_eq!(oshi_s2.run_type, "SINGLE_COUR");
+        assert!(!oshi_s2.schedule_tags.contains(&"CROSS_SEASON".to_string()));
+
+        // Delayed Spring show finishing 2026-07-15 (within 21-day grace) -> SINGLE_COUR
+        let delayed = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "遅延アニメ",
+                name_cn: None,
+                tags: &[],
+                air_date: Some("2026-04-15"),
+                max_episode_air_date: Some("2026-07-15"),
+                total_episodes: Some(13),
+                broadcast_weekday_hint: None,
+                broadcast_time_hint: None,
+                tv_station_hint: None,
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(delayed.airing_seasons, vec!["2026-04"]);
+        assert_eq!(delayed.run_type, "SINGLE_COUR");
+        assert!(!delayed.schedule_tags.contains(&"CROSS_SEASON".to_string()));
+
+        // Real 2-cour 24-ep Winter show: 2026-01-10 .. 2026-06-27 -> 2 cours (NOT 3!)
+        let winter_2c = make("勇者のクズ", "2026-01-10", 24);
+        assert_eq!(winter_2c.airing_seasons, vec!["2026-01", "2026-04"]);
+        assert_eq!(winter_2c.cour_count, Some(2));
+        assert_eq!(winter_2c.run_type, "MULTI_COUR");
+        assert!(winter_2c
+            .schedule_tags
+            .contains(&"CROSS_SEASON".to_string()));
+
+        // Real 2-cour 24-ep Summer show: 2026-07-05 .. 2026-12-13 -> 2 cours
+        let summer_2c = make("夏アニメ2クール", "2026-07-05", 24);
+        assert_eq!(summer_2c.airing_seasons, vec!["2026-07", "2026-10"]);
+        assert_eq!(summer_2c.cour_count, Some(2));
+        assert_eq!(summer_2c.run_type, "MULTI_COUR");
+        assert!(summer_2c
+            .schedule_tags
+            .contains(&"CROSS_SEASON".to_string()));
+
+        // Early-debut 12-ep Summer show: 2026-06-21 .. 2026-09-06 -> SINGLE_COUR
+        let early_summer = make("先行夏アニメ", "2026-06-21", 12);
+        assert_eq!(early_summer.debut_season.as_deref(), Some("2026-07"));
+        assert_eq!(early_summer.end_season.as_deref(), Some("2026-07"));
+        assert_eq!(early_summer.airing_seasons, vec!["2026-07"]);
+        assert_eq!(early_summer.run_type, "SINGLE_COUR");
     }
 }
