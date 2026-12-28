@@ -98,7 +98,8 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [Postman Collection](docs/postman/anime-knowledge-service.postman_collection.json) | Importable Postman v2.1 collection covering all AKS REST & HTTP MCP APIs |
 | [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
 | [Backlog](docs/backlog.md) | Active planned milestones (Postgres RegistryStore, AHS/DownloadHelper, M4, auth layering) |
-| [Completed Backlog](docs/completed-backlog.md) | Completed backlog items moved out of the active queue (`BL-2`, `BL-9`) |
+| [Completed Backlog](docs/completed-backlog.md) | Completed backlog items moved out of the active queue (`BL-1`, `BL-2`, `BL-5`, `BL-6a`, `BL-6b`, `BL-7`, `BL-9`) |
+| [OIDC Setup Guide](docs/oidc-setup.md) | Configuring `thristram-auth` (or any generic OIDC provider) across DownloadHelper, AHS, and AKS |
 | [Cloudflare R2 Setup](docs/r2-setup.md) | Bucket, scoped token, GitHub secrets, verification, and rollback |
 | [Setup & Automation](docs/setup-and-automation.md) | GitHub Actions weekly sync, GHCR Docker builds, NAS & cloud deploy |
 | [ADR 0001](docs/adr/0001-standalone-rust-zero-llm.md) | Standalone Rust service with zero LLM dependency |
@@ -106,3 +107,5 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0003](docs/adr/0003-opaque-deterministic-identity.md) | Opaque deterministic AKS IDs & legacy Host ID translation |
 | [ADR 0004](docs/adr/0004-offline-work-materialization-and-character-attribution.md) | Offline Work materialization & Character→Work attribution |
 | [ADR 0005](docs/adr/0005-search-latency-romaji-normalization-and-codetables.md) | Search latency, Romaji normalization, Work root fix & official position tables |
+| [ADR 0006](docs/adr/0006-postgres-registry-store.md) | Optional shared `PostgresRegistryStore` on Neon Postgres |
+| [ADR 0007](docs/adr/0007-three-tier-auth-and-generic-oidc.md) | 3-tier auth & generic OIDC across AKS, AHS, and DownloadHelper |
