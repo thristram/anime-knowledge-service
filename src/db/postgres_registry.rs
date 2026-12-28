@@ -10,7 +10,7 @@ use sqlx::{PgPool, Row};
 
 use crate::db::registry::{
     CachedEntry, ExportedCharacterWorkPin, ExportedExternalRef, ExportedRedirect, ImportSummary,
-    RegistryExport, RegistryStore,
+    RegistryExport, RegistryStore, ScheduleOverlayEntry,
 };
 use crate::models::{
     build_external_url, Episode, ExternalRef, ExternalRefMeta, IngestRecord, MappingStatus,
@@ -88,6 +88,13 @@ const POSTGRES_SCHEMA_STATEMENTS: &[&str] = &[
         status TEXT NOT NULL,
         updated_by TEXT,
         updated_at TEXT NOT NULL
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS live_schedule_overlay (
+        aks_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        source TEXT NOT NULL,
+        synced_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
     )"#,
 ];
 
@@ -921,6 +928,80 @@ impl RegistryStore for PostgresRegistryStore {
         }
         Ok(out)
     }
+
+    async fn upsert_schedule_overlay_batch(
+        &self,
+        entries: &[ScheduleOverlayEntry],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut payloads = Vec::with_capacity(entries.len());
+        let mut sources = Vec::with_capacity(entries.len());
+        let mut synced_ats = Vec::with_capacity(entries.len());
+        let mut expires_ats = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            ids.push(entry.subject.id.clone());
+            payloads.push(serde_json::to_string(entry)?);
+            sources.push(entry.source.clone());
+            synced_ats.push(entry.synced_at.clone());
+            expires_ats.push(entry.expires_at.clone());
+        }
+
+        sqlx::query(
+            "INSERT INTO live_schedule_overlay (aks_id, payload_json, source, synced_at, expires_at)
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+             ON CONFLICT (aks_id) DO UPDATE SET
+                payload_json = EXCLUDED.payload_json,
+                source = EXCLUDED.source,
+                synced_at = EXCLUDED.synced_at,
+                expires_at = EXCLUDED.expires_at",
+        )
+        .bind(&ids)
+        .bind(&payloads)
+        .bind(&sources)
+        .bind(&synced_ats)
+        .bind(&expires_ats)
+        .execute(&self.pool)
+        .await?;
+        Ok(entries.len())
+    }
+
+    async fn list_schedule_overlay(&self) -> Result<(Vec<ScheduleOverlayEntry>, Option<String>)> {
+        let now = Utc::now().to_rfc3339();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT payload_json, synced_at FROM live_schedule_overlay WHERE expires_at > $1",
+        )
+        .bind(&now)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        let mut latest_sync: Option<String> = None;
+        for (json, synced_at) in rows {
+            if let Ok(entry) = serde_json::from_str::<ScheduleOverlayEntry>(&json) {
+                if latest_sync
+                    .as_deref()
+                    .map(|l| synced_at.as_str() > l)
+                    .unwrap_or(true)
+                {
+                    latest_sync = Some(synced_at);
+                }
+                out.push(entry);
+            }
+        }
+        Ok((out, latest_sync))
+    }
+
+    async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>> {
+        let val: Option<Option<String>> =
+            sqlx::query_scalar("SELECT MAX(synced_at) FROM live_schedule_overlay")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(val.flatten())
+    }
 }
 
 #[cfg(test)]
@@ -1051,6 +1132,60 @@ mod tests {
             .await
             .unwrap();
         assert!(batch_works.contains_key(&work_id));
+
+        // Schedule overlay batch upsert & list
+        let ov_id = format!("aks_subj_ov_{suffix}");
+        let ov_entry = ScheduleOverlayEntry {
+            subject: crate::models::SubjectSummary {
+                id: ov_id.clone(),
+                work_id: None,
+                media_type: "ANIME".to_string(),
+                format: "TV".to_string(),
+                names: LocalizedNames {
+                    original: "Overlay Test".to_string(),
+                    zh: None,
+                    en: None,
+                    aliases: vec![],
+                },
+                air_date: Some("2026-06-21".to_string()),
+                total_episodes: Some(12),
+                score: None,
+                images: None,
+                external_refs: vec![],
+                broadcast: None,
+            },
+            broadcast: crate::models::BroadcastInfo {
+                origin_country: "JP".to_string(),
+                air_year: Some(2026),
+                premiere_month: Some("2026-06".to_string()),
+                debut_season: Some("2026-07".to_string()),
+                airing_seasons: vec!["2026-07".to_string()],
+                run_type: "SINGLE_COUR".to_string(),
+                broadcast_weekday: Some(7),
+                season_cutoff_day: 10,
+                schedule_tags: vec!["2026-07".to_string(), "SINGLE_COUR".to_string()],
+                ..Default::default()
+            },
+            nsfw: false,
+            source: "CALENDAR".to_string(),
+            synced_at: Utc::now().to_rfc3339(),
+            expires_at: (Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+        };
+        assert_eq!(
+            store
+                .upsert_schedule_overlay_batch(&[ov_entry])
+                .await
+                .unwrap(),
+            1
+        );
+        let (ov_list, ov_sync) = store.list_schedule_overlay().await.unwrap();
+        assert!(ov_sync.is_some());
+        assert!(ov_list.iter().any(|e| e.subject.id == ov_id));
+        sqlx::query("DELETE FROM live_schedule_overlay WHERE aks_id = $1")
+            .bind(&ov_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
 
         // Clean up synthetic test records
         sqlx::query("DELETE FROM external_refs WHERE aks_id = $1")

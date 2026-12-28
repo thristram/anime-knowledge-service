@@ -43,8 +43,22 @@ enum Commands {
         #[command(subcommand)]
         action: RegistryCommands,
     },
+    /// Broadcast schedule live overlay commands.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleCommands,
+    },
     /// Verify configuration, storage, and active snapshot health.
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum ScheduleCommands {
+    /// Sync current & upcoming season anime from Bangumi calendar/search into registry overlay.
+    Sync {
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -269,6 +283,20 @@ async fn main() -> Result<()> {
                 });
             }
 
+            if config.schedule_sync_interval_seconds > 0 {
+                let svc = service.clone();
+                let interval = Duration::from_secs(config.schedule_sync_interval_seconds);
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    loop {
+                        ticker.tick().await;
+                        if let Err(err) = svc.sync_schedule_overlay(false).await {
+                            tracing::warn!("Background schedule overlay sync failed: {err}");
+                        }
+                    }
+                });
+            }
+
             let addr = format!("{}:{}", config.host, config.port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             tracing::info!(
@@ -381,6 +409,13 @@ async fn main() -> Result<()> {
                 output,
             } => {
                 export_http_registry(&base_url, token.as_deref(), &ids_file, &output).await?;
+            }
+        },
+        Commands::Schedule { action } => match action {
+            ScheduleCommands::Sync { force } => {
+                let service = bootstrap(config).await?;
+                let res = service.sync_schedule_overlay(force).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
             }
         },
         Commands::Doctor => {

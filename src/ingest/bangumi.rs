@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,14 @@ use crate::identity::{
     aks_subject_id_from_bgm, aks_work_id,
 };
 use crate::models::TagCount;
+use crate::schedule::{compute_broadcast_info, BroadcastComputeInput, DEFAULT_SEASON_CUTOFF_DAY};
+
+struct ScheduleInfoboxHint {
+    weekday: Option<u8>,
+    time: Option<String>,
+    station: Option<String>,
+    country: Option<String>,
+}
 
 const MAX_SUMMARY_CHARS: usize = 2000;
 const MAX_TAGS: usize = 20;
@@ -89,6 +97,22 @@ pub fn build_archive_db(
     version: &str,
     mappings_json_path: Option<&Path>,
 ) -> Result<ArchiveCounts> {
+    build_archive_db_with_cutoff(
+        archive_dir,
+        output_db_path,
+        version,
+        mappings_json_path,
+        DEFAULT_SEASON_CUTOFF_DAY,
+    )
+}
+
+pub fn build_archive_db_with_cutoff(
+    archive_dir: &Path,
+    output_db_path: &Path,
+    version: &str,
+    mappings_json_path: Option<&Path>,
+    season_cutoff_day: u32,
+) -> Result<ArchiveCounts> {
     let subject_file = find_archive_file(
         archive_dir,
         &[
@@ -118,6 +142,7 @@ pub fn build_archive_db(
 
     // Track ANIME (type=2) and REAL (type=6) subject IDs so we skip MUSIC (type=3) CD tracks during episode ingest.
     let mut keep_episode_subjects: HashSet<i64> = HashSet::new();
+    let mut anime_schedule_hints: HashMap<i64, ScheduleInfoboxHint> = HashMap::new();
 
     // 1. Subjects (100% of all 5 media types, dropping raw infobox & score_details)
     {
@@ -172,6 +197,17 @@ pub fn build_archive_db(
                 .map(String::from);
 
             let infobox = parse_infobox(&extract_infobox_str(&rec));
+            if media_type_code == 2 {
+                anime_schedule_hints.insert(
+                    bgm_id,
+                    ScheduleInfoboxHint {
+                        weekday: infobox.broadcast_weekday,
+                        time: infobox.broadcast_time.clone(),
+                        station: infobox.tv_station.clone(),
+                        country: infobox.origin_country_hint.clone(),
+                    },
+                );
+            }
             let name_cn = raw_name_cn.or(infobox.zh_name);
             let name_en = infobox.en_name;
             let aliases = merge_aliases(infobox.aliases, Vec::new());
@@ -768,10 +804,17 @@ pub fn build_archive_db(
     // 7. Offline precomputation (BL-2): materialize default Anime Works, cross-work relations, and Character->Work prominence.
     materialize_works_and_character_attributions(&mut conn)?;
 
+    // 7b. Offline precomputation (Schedule / Schema v3): materialize anime_schedule_meta for fast timetable queries.
+    materialize_anime_schedule_meta(&mut conn, &anime_schedule_hints, season_cutoff_day)?;
+
     // Metadata
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
         params![ARCHIVE_SCHEMA_VERSION],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('season_cutoff_day', ?1)",
+        params![season_cutoff_day.clamp(1, 25).to_string()],
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('version', ?1)",
@@ -1410,6 +1453,122 @@ fn materialize_works_and_character_attributions(conn: &mut Connection) -> Result
         }
     }
     drop(ins_cw);
+    tx.commit()?;
+    Ok(())
+}
+
+fn materialize_anime_schedule_meta(
+    conn: &mut Connection,
+    hints: &HashMap<i64, ScheduleInfoboxHint>,
+    season_cutoff_day: u32,
+) -> Result<()> {
+    // Gather max MAIN episode air_date per anime subject to detect actual endDate / multi-cour spans.
+    let mut max_ep_dates: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT subject_bgm_id, MAX(air_date)
+             FROM episodes
+             WHERE episode_type = 'MAIN' AND air_date IS NOT NULL AND air_date != ''
+             GROUP BY subject_bgm_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (bgm_id, dt) = row?;
+            if let Some(d) = dt {
+                max_ep_dates.insert(bgm_id, d);
+            }
+        }
+    }
+
+    type SubjectScheduleRow = (
+        String,
+        i64,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        String,
+    );
+    let subjects: Vec<SubjectScheduleRow> = {
+        let mut stmt = conn.prepare(
+            "SELECT aks_id, bgm_id, format, nsfw, name, name_cn, air_date, total_episodes, tags_json
+             FROM subjects
+             WHERE media_type = 'ANIME'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let tx = conn.transaction()?;
+    let mut insert = tx.prepare(
+        "INSERT OR REPLACE INTO anime_schedule_meta (
+            aks_id, bgm_id, format, nsfw, origin_country, air_date, air_year, premiere_month,
+            debut_season, end_date, end_season, cour_count, run_type, is_ongoing,
+            broadcast_weekday, broadcast_time, airing_seasons_json, airing_seasons_truncated,
+            schedule_tags_json
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+    )?;
+    for (aks_id, bgm_id, format, nsfw, name, name_cn, air_date, total_episodes, tags_json) in
+        subjects
+    {
+        let tags: Vec<TagCount> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let hint = hints.get(&bgm_id);
+        let info = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: &name,
+                name_cn: name_cn.as_deref(),
+                tags: &tags,
+                air_date: air_date.as_deref(),
+                max_episode_air_date: max_ep_dates.get(&bgm_id).map(String::as_str),
+                total_episodes,
+                broadcast_weekday_hint: hint.and_then(|h| h.weekday),
+                broadcast_time_hint: hint.and_then(|h| h.time.as_deref()),
+                tv_station_hint: hint.and_then(|h| h.station.as_deref()),
+                country_hint: hint.and_then(|h| h.country.as_deref()),
+            },
+            season_cutoff_day,
+        );
+        insert.execute(params![
+            aks_id,
+            bgm_id,
+            format,
+            nsfw,
+            info.origin_country,
+            air_date,
+            info.air_year,
+            info.premiere_month,
+            info.debut_season,
+            info.end_date,
+            info.end_season,
+            info.cour_count,
+            info.run_type,
+            i64::from(info.is_ongoing),
+            info.broadcast_weekday.map(i64::from),
+            info.broadcast_time,
+            serde_json::to_string(&info.airing_seasons)?,
+            i64::from(info.airing_seasons_truncated),
+            serde_json::to_string(&info.schedule_tags)?,
+        ])?;
+    }
+    drop(insert);
     tx.commit()?;
     Ok(())
 }

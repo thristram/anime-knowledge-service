@@ -1,0 +1,806 @@
+use std::collections::HashSet;
+
+use chrono::{Datelike, Duration, NaiveDate, Utc};
+
+use crate::models::{AnimeScheduleRequest, BroadcastInfo, TagCount};
+
+pub const DEFAULT_SEASON_CUTOFF_DAY: u32 = 10;
+pub const MAX_AIRING_SEASONS_BEFORE_TRUNCATE: usize = 8;
+pub const TRUNCATED_AIRING_SEASONS_KEEP: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct BroadcastComputeInput<'a> {
+    pub name: &'a str,
+    pub name_cn: Option<&'a str>,
+    pub tags: &'a [TagCount],
+    pub air_date: Option<&'a str>,
+    pub max_episode_air_date: Option<&'a str>,
+    pub total_episodes: Option<i64>,
+    pub broadcast_weekday_hint: Option<u8>,
+    pub broadcast_time_hint: Option<&'a str>,
+    pub tv_station_hint: Option<&'a str>,
+    pub country_hint: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedScheduleQuery {
+    pub years: HashSet<i32>,
+    pub seasons: Vec<String>,
+    pub season_set: HashSet<String>,
+    pub premiere_months: HashSet<String>,
+    pub season_mode: String, // "AIRING" | "DEBUT"
+    pub include_long_running: bool,
+    pub formats: HashSet<String>,          // empty = ALL
+    pub origin_countries: HashSet<String>, // empty = ALL
+    pub weekdays: HashSet<u8>,             // empty = ALL
+    pub include_nsfw: bool,
+    pub group_by: String, // "NONE" | "WEEKDAY" | "SEASON"
+    pub sort_by: String,  // "AIR_DATE_ASC" | "AIR_DATE_DESC" | "SCORE_DESC" | "RANK_ASC"
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleMatchMeta {
+    pub is_continuing: bool,
+    pub matched_seasons: Vec<String>,
+}
+
+pub fn clamp_cutoff_day(day: u32) -> u32 {
+    day.clamp(1, 25)
+}
+
+pub fn parse_ymd(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 {
+        if let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Map a calendar date to its Japanese anime cour season (`YYYY-01|04|07|10`)
+/// using the configurable early-premiere cutoff day (default `10`):
+/// - `12/cutoff ..= 03/(cutoff-1)` -> `01` (Dec dates roll into `year + 1`)
+/// - `03/cutoff ..= 06/(cutoff-1)` -> `04`
+/// - `06/cutoff ..= 09/(cutoff-1)` -> `07`
+/// - `09/cutoff ..= 12/(cutoff-1)` -> `10`
+pub fn season_for_date(date: NaiveDate, cutoff_day: u32) -> String {
+    let cutoff = clamp_cutoff_day(cutoff_day);
+    let y = date.year();
+    let m = date.month();
+    let d = date.day();
+
+    let (sy, sm) = match m {
+        12 if d >= cutoff => (y + 1, 1),
+        12 => (y, 10),
+        1 | 2 => (y, 1),
+        3 if d >= cutoff => (y, 4),
+        3 => (y, 1),
+        4 | 5 => (y, 4),
+        6 if d >= cutoff => (y, 7),
+        6 => (y, 4),
+        7 | 8 => (y, 7),
+        9 if d >= cutoff => (y, 10),
+        9 => (y, 7),
+        10 | 11 => (y, 10),
+        _ => (y, 1),
+    };
+    format!("{sy:04}-{sm:02}")
+}
+
+pub fn current_season(cutoff_day: u32) -> String {
+    season_for_date(Utc::now().date_naive(), cutoff_day)
+}
+
+pub fn parse_season(season: &str) -> Option<(i32, u32)> {
+    let s = season.trim();
+    let (y_str, m_str) = s.split_once('-')?;
+    let y: i32 = y_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    if matches!(m, 1 | 4 | 7 | 10) {
+        Some((y, m))
+    } else {
+        None
+    }
+}
+
+pub fn season_ord(season: &str) -> Option<i32> {
+    let (y, m) = parse_season(season)?;
+    let q = match m {
+        1 => 0,
+        4 => 1,
+        7 => 2,
+        10 => 3,
+        _ => return None,
+    };
+    Some(y * 4 + q)
+}
+
+pub fn season_from_ord(ord: i32) -> String {
+    let y = ord.div_euclid(4);
+    let q = ord.rem_euclid(4);
+    let m = match q {
+        0 => 1,
+        1 => 4,
+        2 => 7,
+        _ => 10,
+    };
+    format!("{y:04}-{m:02}")
+}
+
+pub fn next_season(season: &str) -> Option<String> {
+    Some(season_from_ord(season_ord(season)? + 1))
+}
+
+/// Returns `(seasons_vec, truncated, total_cour_count)`.
+pub fn enumerate_seasons(start: &str, end: &str, max_items: usize) -> (Vec<String>, bool, usize) {
+    let (Some(s_ord), Some(e_ord)) = (season_ord(start), season_ord(end)) else {
+        return (vec![start.to_string()], false, 1);
+    };
+    if e_ord < s_ord {
+        return (vec![start.to_string()], false, 1);
+    }
+    let total = (e_ord - s_ord + 1) as usize;
+    if total > max_items {
+        let kept = (0..TRUNCATED_AIRING_SEASONS_KEEP.min(total))
+            .map(|i| season_from_ord(s_ord + i as i32))
+            .collect();
+        (kept, true, total)
+    } else {
+        let all = (s_ord..=e_ord).map(season_from_ord).collect();
+        (all, false, total)
+    }
+}
+
+/// Compute the approximate UTC/JST calendar date window covering `[start_season, end_season]`
+/// for Bangumi `/v0/search/subjects` live overlay syncing.
+pub fn date_window_for_seasons(
+    start_season: &str,
+    end_season: &str,
+    cutoff_day: u32,
+) -> (String, String) {
+    let cutoff = clamp_cutoff_day(cutoff_day);
+    let start = if let Some((y, m)) = parse_season(start_season) {
+        let (sy, sm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+        NaiveDate::from_ymd_opt(sy, sm, cutoff).unwrap_or_else(|| Utc::now().date_naive())
+    } else {
+        Utc::now().date_naive() - Duration::days(30)
+    };
+    let end = if let Some((y, m)) = parse_season(end_season) {
+        let (ey, em) = if m == 10 { (y, 12) } else { (y, m + 2) };
+        NaiveDate::from_ymd_opt(ey, em, cutoff.saturating_sub(1).max(1))
+            .unwrap_or_else(|| Utc::now().date_naive() + Duration::days(150))
+    } else {
+        Utc::now().date_naive() + Duration::days(150)
+    };
+    (
+        start.format("%Y-%m-%d").to_string(),
+        end.format("%Y-%m-%d").to_string(),
+    )
+}
+
+fn contains_kana(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}')
+    })
+}
+
+fn has_tag(tags: &[TagCount], needle: &str) -> bool {
+    tags.iter().any(|t| {
+        let name = t.name.trim();
+        name.eq_ignore_ascii_case(needle) || name.contains(needle)
+    })
+}
+
+pub fn infer_origin_country(
+    name: &str,
+    name_cn: Option<&str>,
+    tags: &[TagCount],
+    country_hint: Option<&str>,
+    tv_station: Option<&str>,
+    has_jp_weekday: bool,
+) -> String {
+    if let Some(hint) = country_hint {
+        let h = hint.to_ascii_lowercase();
+        if h.contains("日本") || h.contains("japan") || h == "jp" {
+            return "JP".to_string();
+        }
+        if h.contains("中国")
+            || h.contains("国产")
+            || h.contains("大陆")
+            || h.contains("台湾")
+            || h.contains("香港")
+            || h.contains("china")
+        {
+            return "CN".to_string();
+        }
+        if h.contains("美国")
+            || h.contains("欧美")
+            || h.contains("usa")
+            || h.contains("united states")
+        {
+            return "US".to_string();
+        }
+        if h.contains("韩国") || h.contains("korea") {
+            return "KR".to_string();
+        }
+    }
+
+    // Explicit non-JP tags take priority to prevent CN/US/KR shows with Japanese dubs slipping in.
+    for cn_tag in ["国产", "国创", "国漫", "中国动画", "国产动画"] {
+        if has_tag(tags, cn_tag) {
+            return "CN".to_string();
+        }
+    }
+    if has_tag(tags, "韩国动画") || has_tag(tags, "韩漫") {
+        return "KR".to_string();
+    }
+    for us_tag in ["美国", "欧美", "美漫"] {
+        if has_tag(tags, us_tag) {
+            return "US".to_string();
+        }
+    }
+
+    // Strong JP signals
+    let jp_tag = has_tag(tags, "日本动画") || has_tag(tags, "日本") || has_tag(tags, "TV");
+    let jp_station = tv_station
+        .map(|s| {
+            let u = s.to_ascii_uppercase();
+            [
+                "TOKYO MX",
+                "BS11",
+                "MBS",
+                "TBS",
+                "NHK",
+                "CX",
+                "AT-X",
+                "TV TOKYO",
+                "テレビ",
+            ]
+            .iter()
+            .any(|k| u.contains(k) || s.contains(k))
+        })
+        .unwrap_or(false);
+    let kana_in_title = contains_kana(name) || name_cn.map(contains_kana).unwrap_or(false);
+
+    if kana_in_title || jp_station || has_jp_weekday {
+        return "JP".to_string();
+    }
+    if has_tag(tags, "中国") {
+        return "CN".to_string();
+    }
+    if jp_tag {
+        return "JP".to_string();
+    }
+    "UNKNOWN".to_string()
+}
+
+pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32) -> BroadcastInfo {
+    let cutoff = clamp_cutoff_day(cutoff_day);
+    let origin_country = infer_origin_country(
+        input.name,
+        input.name_cn,
+        input.tags,
+        input.country_hint,
+        input.tv_station_hint,
+        input.broadcast_weekday_hint.is_some(),
+    );
+
+    let start_date = input.air_date.and_then(parse_ymd);
+    let air_year = start_date.map(|d| d.year());
+    let premiere_month = start_date.map(|d| format!("{:04}-{:02}", d.year(), d.month()));
+    let debut_season = start_date.map(|d| season_for_date(d, cutoff));
+
+    let broadcast_weekday = input
+        .broadcast_weekday_hint
+        .filter(|d| (1..=7).contains(d))
+        .or_else(|| start_date.map(|d| d.weekday().number_from_monday() as u8));
+
+    let total_eps = input.total_episodes.filter(|&e| e > 0);
+    let max_ep_date = input.max_episode_air_date.and_then(parse_ymd);
+    let today = Utc::now().date_naive();
+
+    let is_unbounded_long_running = match total_eps {
+        Some(eps) if eps >= 60 => true,
+        None => {
+            // If air_date is > 18 months ago and there's no total episode count or end date in sight,
+            // treat as likely ongoing long-running if there is no explicit recent finale date.
+            matches!((start_date, max_ep_date), (Some(sd), None) if (today - sd).num_days() > 540)
+        }
+        _ => false,
+    };
+
+    let estimated_end_date: Option<NaiveDate> = if let Some(ed) = max_ep_date {
+        match (start_date, total_eps) {
+            (Some(sd), Some(eps)) if eps < 60 && ed < sd + Duration::days((eps - 1) * 7) => {
+                // Incomplete episode dates in archive (e.g. only ep 1..3 entered for upcoming 24-ep show).
+                Some(sd + Duration::days((eps - 1) * 7))
+            }
+            _ => Some(ed),
+        }
+    } else if let (Some(sd), Some(eps)) = (start_date, total_eps) {
+        if eps >= 1 {
+            Some(sd + Duration::days((eps - 1) * 7))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Ongoing long-running if unbounded without a finalized episode date in the past.
+    let is_ongoing = match (is_unbounded_long_running, total_eps, estimated_end_date) {
+        (true, None, _) => true,
+        (true, Some(eps), Some(ed)) if eps >= 60 && ed >= today - Duration::days(30) => true,
+        (false, None, None) if start_date.is_some() => false,
+        _ => false,
+    };
+
+    let (end_date, end_season) = if is_ongoing {
+        (None, None)
+    } else if let Some(ed) = estimated_end_date {
+        (
+            Some(ed.format("%Y-%m-%d").to_string()),
+            Some(season_for_date(ed, cutoff)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (airing_seasons, airing_seasons_truncated, cour_count_opt, run_type) = match &debut_season {
+        None => (Vec::new(), false, None, "UNKNOWN".to_string()),
+        Some(debut) => {
+            if is_ongoing {
+                let first4 = season_ord(debut)
+                    .map(|o| (0..4).map(|i| season_from_ord(o + i)).collect())
+                    .unwrap_or_else(|| vec![debut.clone()]);
+                (first4, true, None, "LONG_RUNNING".to_string())
+            } else if let Some(es) = &end_season {
+                let (seasons, truncated, total_cours) =
+                    enumerate_seasons(debut, es, MAX_AIRING_SEASONS_BEFORE_TRUNCATE);
+                let run_type = if total_cours >= 5 || total_eps.unwrap_or(0) >= 60 {
+                    "LONG_RUNNING"
+                } else if total_cours >= 2 || total_eps.unwrap_or(0) >= 16 {
+                    "MULTI_COUR"
+                } else {
+                    "SINGLE_COUR"
+                };
+                (
+                    seasons,
+                    truncated,
+                    Some(total_cours as i64),
+                    run_type.to_string(),
+                )
+            } else {
+                let run_type = if total_eps.unwrap_or(0) >= 60 {
+                    "LONG_RUNNING"
+                } else if total_eps.unwrap_or(0) >= 16 {
+                    "MULTI_COUR"
+                } else {
+                    "SINGLE_COUR"
+                };
+                (vec![debut.clone()], false, Some(1), run_type.to_string())
+            }
+        }
+    };
+
+    let mut schedule_tags: Vec<String> = Vec::new();
+    if !airing_seasons_truncated {
+        for s in &airing_seasons {
+            if !schedule_tags.contains(s) {
+                schedule_tags.push(s.clone());
+            }
+        }
+    }
+    if run_type != "UNKNOWN" {
+        schedule_tags.push(run_type.clone());
+    }
+    if airing_seasons.len() >= 2 || airing_seasons_truncated || cour_count_opt.unwrap_or(0) >= 2 {
+        schedule_tags.push("CROSS_SEASON".to_string());
+    }
+    if is_ongoing {
+        schedule_tags.push("ONGOING".to_string());
+    }
+
+    BroadcastInfo {
+        origin_country,
+        air_year,
+        premiere_month,
+        debut_season,
+        end_date,
+        end_season,
+        airing_seasons,
+        airing_seasons_truncated,
+        cour_count: cour_count_opt,
+        run_type,
+        is_ongoing,
+        broadcast_weekday,
+        broadcast_time: input.broadcast_time_hint.map(String::from),
+        season_cutoff_day: cutoff,
+        schedule_tags,
+    }
+}
+
+pub fn normalize_schedule_query(
+    req: &AnimeScheduleRequest,
+    cutoff_day: u32,
+) -> NormalizedScheduleQuery {
+    let mut years: HashSet<i32> = req.years.iter().copied().collect();
+    let mut seasons: Vec<String> = req
+        .seasons
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| parse_season(s).is_some())
+        .collect();
+    let premiere_months: HashSet<String> = req
+        .premiere_months
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'))
+        .collect();
+
+    if years.is_empty() && seasons.is_empty() && premiere_months.is_empty() {
+        seasons.push(current_season(cutoff_day));
+    }
+    seasons.sort();
+    seasons.dedup();
+    let season_set: HashSet<String> = seasons.iter().cloned().collect();
+
+    let season_mode = if req.season_mode.eq_ignore_ascii_case("DEBUT") {
+        "DEBUT".to_string()
+    } else {
+        "AIRING".to_string()
+    };
+
+    let raw_formats = if req.formats.is_empty() {
+        vec!["TV".to_string()]
+    } else {
+        req.formats.clone()
+    };
+    let formats: HashSet<String> = if raw_formats.iter().any(|f| f.eq_ignore_ascii_case("ALL")) {
+        HashSet::new()
+    } else {
+        raw_formats
+            .into_iter()
+            .map(|f| f.trim().to_ascii_uppercase())
+            .filter(|f| !f.is_empty())
+            .collect()
+    };
+
+    let raw_countries = if req.origin_countries.is_empty() {
+        vec!["JP".to_string()]
+    } else {
+        req.origin_countries.clone()
+    };
+    let origin_countries: HashSet<String> =
+        if raw_countries.iter().any(|c| c.eq_ignore_ascii_case("ALL")) {
+            HashSet::new()
+        } else {
+            raw_countries
+                .into_iter()
+                .map(|c| c.trim().to_ascii_uppercase())
+                .filter(|c| !c.is_empty())
+                .collect()
+        };
+
+    let weekdays: HashSet<u8> = req
+        .weekdays
+        .iter()
+        .copied()
+        .filter(|d| (1..=7).contains(d))
+        .collect();
+
+    let group_by = match req.group_by.trim().to_ascii_uppercase().as_str() {
+        "WEEKDAY" => "WEEKDAY".to_string(),
+        "SEASON" => "SEASON".to_string(),
+        _ => "NONE".to_string(),
+    };
+
+    let sort_by = match req.sort_by.trim().to_ascii_uppercase().as_str() {
+        "AIR_DATE_DESC" => "AIR_DATE_DESC".to_string(),
+        "SCORE_DESC" => "SCORE_DESC".to_string(),
+        "RANK_ASC" => "RANK_ASC".to_string(),
+        _ => "AIR_DATE_ASC".to_string(),
+    };
+
+    // Guard against nonsense years
+    years.retain(|&y| (1900..=2100).contains(&y));
+
+    NormalizedScheduleQuery {
+        years,
+        seasons,
+        season_set,
+        premiere_months,
+        season_mode,
+        include_long_running: req.include_long_running,
+        formats,
+        origin_countries,
+        weekdays,
+        include_nsfw: req.include_nsfw,
+        group_by,
+        sort_by,
+        limit: req.limit.clamp(1, 200),
+        offset: req.offset,
+    }
+}
+
+pub fn covers_season(info: &BroadcastInfo, target_season: &str, season_mode: &str) -> bool {
+    let Some(debut) = info.debut_season.as_deref() else {
+        return false;
+    };
+    if debut == target_season {
+        return true;
+    }
+    if season_mode == "DEBUT" {
+        return false;
+    }
+    if info.airing_seasons.iter().any(|s| s == target_season) {
+        return true;
+    }
+    // Interval fallback for truncated multi-year / ongoing long-running series.
+    let (Some(t_ord), Some(d_ord)) = (season_ord(target_season), season_ord(debut)) else {
+        return false;
+    };
+    if t_ord < d_ord {
+        return false;
+    }
+    if info.is_ongoing {
+        return true;
+    }
+    if let Some(end) = info.end_season.as_deref().and_then(season_ord) {
+        return t_ord <= end;
+    }
+    false
+}
+
+pub fn covers_year(info: &BroadcastInfo, target_year: i32, season_mode: &str) -> bool {
+    if info.air_year == Some(target_year) {
+        return true;
+    }
+    if season_mode == "DEBUT" {
+        return false;
+    }
+    if info
+        .airing_seasons
+        .iter()
+        .any(|s| s.starts_with(&format!("{target_year:04}-")))
+    {
+        return true;
+    }
+    let Some(start_y) = info.air_year else {
+        return false;
+    };
+    if target_year < start_y {
+        return false;
+    }
+    if info.is_ongoing {
+        return true;
+    }
+    if let Some(end_y) = info
+        .end_season
+        .as_deref()
+        .and_then(|s| s.get(0..4))
+        .and_then(|y| y.parse::<i32>().ok())
+    {
+        return target_year <= end_y;
+    }
+    false
+}
+
+pub fn matches_schedule_query(
+    info: &BroadcastInfo,
+    format: &str,
+    nsfw: bool,
+    q: &NormalizedScheduleQuery,
+) -> Option<ScheduleMatchMeta> {
+    if !q.include_nsfw && nsfw {
+        return None;
+    }
+    if !q.include_long_running && info.run_type == "LONG_RUNNING" {
+        return None;
+    }
+    if !q.formats.is_empty() && !q.formats.contains(&format.to_ascii_uppercase()) {
+        return None;
+    }
+    if !q.origin_countries.is_empty()
+        && !q
+            .origin_countries
+            .contains(&info.origin_country.to_ascii_uppercase())
+    {
+        return None;
+    }
+    if !q.weekdays.is_empty() {
+        match info.broadcast_weekday {
+            Some(wd) if q.weekdays.contains(&wd) => {}
+            _ => return None,
+        }
+    }
+
+    // Time filters are OR'd across years, seasons, and premiereMonths.
+    let mut matched_seasons = Vec::new();
+    let mut time_matched = false;
+
+    for s in &q.seasons {
+        if covers_season(info, s, &q.season_mode) {
+            time_matched = true;
+            matched_seasons.push(s.clone());
+        }
+    }
+    for &y in &q.years {
+        if covers_year(info, y, &q.season_mode) {
+            time_matched = true;
+        }
+    }
+    if let Some(pm) = info.premiere_month.as_deref() {
+        if q.premiere_months.contains(pm) {
+            time_matched = true;
+        }
+    }
+
+    if !time_matched {
+        return None;
+    }
+
+    if matched_seasons.is_empty() {
+        if let Some(debut) = &info.debut_season {
+            matched_seasons.push(debut.clone());
+        }
+    }
+
+    // Contextual `isContinuing`: true when the query targets season(s) and none of the matched
+    // seasons equals the show's debut season (i.e. it carried over from an earlier cour).
+    let is_continuing = if !q.season_set.is_empty() {
+        match info.debut_season.as_deref() {
+            Some(debut) => !q.season_set.contains(debut),
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    Some(ScheduleMatchMeta {
+        is_continuing,
+        matched_seasons,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_season_cutoff_day_10_rules() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(season_for_date(d(2026, 6, 5), 10), "2026-04");
+        assert_eq!(season_for_date(d(2026, 6, 9), 10), "2026-04");
+        assert_eq!(season_for_date(d(2026, 6, 10), 10), "2026-07");
+        assert_eq!(season_for_date(d(2026, 6, 21), 10), "2026-07");
+        assert_eq!(season_for_date(d(2026, 12, 9), 10), "2026-10");
+        assert_eq!(season_for_date(d(2026, 12, 10), 10), "2027-01");
+        assert_eq!(season_for_date(d(2026, 12, 25), 10), "2027-01");
+        assert_eq!(season_for_date(d(2026, 3, 9), 10), "2026-01");
+        assert_eq!(season_for_date(d(2026, 3, 10), 10), "2026-04");
+        // Configurable cutoff day (e.g. 20)
+        assert_eq!(season_for_date(d(2026, 6, 15), 20), "2026-04");
+        assert_eq!(season_for_date(d(2026, 6, 21), 20), "2026-07");
+    }
+
+    #[test]
+    fn test_multi_cour_and_long_running_classification() {
+        let two_cour = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "フリーレン",
+                name_cn: Some("葬送的芙莉莲"),
+                tags: &[],
+                air_date: Some("2026-06-21"),
+                max_episode_air_date: None,
+                total_episodes: Some(24),
+                broadcast_weekday_hint: Some(7),
+                broadcast_time_hint: Some("23:30"),
+                tv_station_hint: Some("TOKYO MX"),
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(two_cour.origin_country, "JP");
+        assert_eq!(two_cour.premiere_month.as_deref(), Some("2026-06"));
+        assert_eq!(two_cour.debut_season.as_deref(), Some("2026-07"));
+        assert_eq!(two_cour.airing_seasons, vec!["2026-07", "2026-10"]);
+        assert_eq!(two_cour.run_type, "MULTI_COUR");
+        assert_eq!(two_cour.cour_count, Some(2));
+        assert!(two_cour.schedule_tags.contains(&"MULTI_COUR".to_string()));
+        assert!(two_cour.schedule_tags.contains(&"CROSS_SEASON".to_string()));
+
+        // Querying 2026-10 AIRING includes it with is_continuing = true
+        let q_oct_airing = normalize_schedule_query(
+            &AnimeScheduleRequest {
+                seasons: vec!["2026-10".to_string()],
+                season_mode: "AIRING".to_string(),
+                ..Default::default()
+            },
+            10,
+        );
+        let m = matches_schedule_query(&two_cour, "TV", false, &q_oct_airing).unwrap();
+        assert!(m.is_continuing);
+
+        // Querying 2026-10 DEBUT excludes it
+        let q_oct_debut = normalize_schedule_query(
+            &AnimeScheduleRequest {
+                seasons: vec!["2026-10".to_string()],
+                season_mode: "DEBUT".to_string(),
+                ..Default::default()
+            },
+            10,
+        );
+        assert!(matches_schedule_query(&two_cour, "TV", false, &q_oct_debut).is_none());
+
+        // Ongoing long-running series
+        let conan = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "名探偵コナン",
+                name_cn: Some("名侦探柯南"),
+                tags: &[],
+                air_date: Some("1996-01-08"),
+                max_episode_air_date: None,
+                total_episodes: None,
+                broadcast_weekday_hint: Some(6),
+                broadcast_time_hint: Some("18:00"),
+                tv_station_hint: None,
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(conan.run_type, "LONG_RUNNING");
+        assert!(conan.is_ongoing);
+        assert!(conan.airing_seasons_truncated);
+        assert!(conan.schedule_tags.contains(&"ONGOING".to_string()));
+        assert!(matches_schedule_query(&conan, "TV", false, &q_oct_airing).is_none());
+
+        let q_with_lr = normalize_schedule_query(
+            &AnimeScheduleRequest {
+                seasons: vec!["2026-10".to_string()],
+                season_mode: "AIRING".to_string(),
+                include_long_running: true,
+                ..Default::default()
+            },
+            10,
+        );
+        let cm = matches_schedule_query(&conan, "TV", false, &q_with_lr).unwrap();
+        assert!(cm.is_continuing);
+    }
+
+    #[test]
+    fn test_origin_country_and_hybrid_or_query() {
+        let cn = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "凡人修仙传",
+                name_cn: Some("凡人修仙传"),
+                tags: &[TagCount {
+                    name: "国漫".to_string(),
+                    count: 100,
+                }],
+                air_date: Some("2026-07-01"),
+                max_episode_air_date: None,
+                total_episodes: Some(12),
+                broadcast_weekday_hint: None,
+                broadcast_time_hint: None,
+                tv_station_hint: None,
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(cn.origin_country, "CN");
+
+        let q = normalize_schedule_query(
+            &AnimeScheduleRequest {
+                years: vec![2025],
+                seasons: vec!["2026-07".to_string()],
+                ..Default::default()
+            },
+            10,
+        );
+        assert!(matches_schedule_query(&cn, "TV", false, &q).is_none());
+    }
+}

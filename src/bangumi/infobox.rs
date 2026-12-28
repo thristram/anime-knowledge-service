@@ -12,6 +12,10 @@ pub struct ParsedInfobox {
     pub total_episodes: Option<i64>,
     pub original_source: Option<String>,
     pub air_date: Option<String>,
+    pub broadcast_weekday: Option<u8>,
+    pub broadcast_time: Option<String>,
+    pub tv_station: Option<String>,
+    pub origin_country_hint: Option<String>,
 }
 
 pub fn parse_infobox(raw: &str) -> ParsedInfobox {
@@ -136,6 +140,19 @@ pub fn parse_infobox(raw: &str) -> ParsedInfobox {
             {
                 parsed.air_date = normalize_bangumi_date(cleaned);
             }
+            "放送星期" | "播放星期" if parsed.broadcast_weekday.is_none() => {
+                parsed.broadcast_weekday = parse_broadcast_weekday(cleaned);
+            }
+            "放送时间" | "播放时间" if parsed.broadcast_time.is_none() => {
+                parsed.broadcast_time = parse_broadcast_time(cleaned);
+            }
+            "电视台" | "播放电视台" if parsed.tv_station.is_none() => {
+                parsed.tv_station = Some(cleaned.to_string());
+            }
+            "制片国家/地区" | "国家/地区" | "地区" if parsed.origin_country_hint.is_none() =>
+            {
+                parsed.origin_country_hint = Some(cleaned.to_string());
+            }
             _ => {}
         }
     }
@@ -212,9 +229,127 @@ pub fn normalize_bangumi_date(raw: &str) -> Option<String> {
     }
 }
 
+pub fn parse_broadcast_weekday(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if s.contains("星期一")
+        || s.contains("周一")
+        || s.contains("礼拜一")
+        || s.contains("月曜")
+        || s == "月"
+        || lower.starts_with("mon")
+    {
+        Some(1)
+    } else if s.contains("星期二")
+        || s.contains("周二")
+        || s.contains("礼拜二")
+        || s.contains("火曜")
+        || s == "火"
+        || lower.starts_with("tue")
+    {
+        Some(2)
+    } else if s.contains("星期三")
+        || s.contains("周三")
+        || s.contains("礼拜三")
+        || s.contains("水曜")
+        || s == "水"
+        || lower.starts_with("wed")
+    {
+        Some(3)
+    } else if s.contains("星期四")
+        || s.contains("周四")
+        || s.contains("礼拜四")
+        || s.contains("木曜")
+        || s == "木"
+        || lower.starts_with("thu")
+    {
+        Some(4)
+    } else if s.contains("星期五")
+        || s.contains("周五")
+        || s.contains("礼拜五")
+        || s.contains("金曜")
+        || s == "金"
+        || lower.starts_with("fri")
+    {
+        Some(5)
+    } else if s.contains("星期六")
+        || s.contains("周六")
+        || s.contains("礼拜六")
+        || s.contains("土曜")
+        || s == "土"
+        || lower.starts_with("sat")
+    {
+        Some(6)
+    } else if s.contains("星期日")
+        || s.contains("星期天")
+        || s.contains("周日")
+        || s.contains("周天")
+        || s.contains("礼拜日")
+        || s.contains("礼拜天")
+        || s.contains("日曜")
+        || s == "日"
+        || lower.starts_with("sun")
+    {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+pub fn parse_broadcast_time(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let normalized = s.replace(['：', '点', '时'], ":");
+    let bytes = normalized.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' && i >= 1 && i + 1 < bytes.len() {
+            let h_start = normalized[..i]
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let h_str = &normalized[h_start..i];
+            let m_end = normalized[i + 1..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map(|p| i + 1 + p)
+                .unwrap_or(normalized.len());
+            let m_str = &normalized[i + 1..m_end];
+            if !h_str.is_empty() && h_str.len() <= 2 && m_str.len() == 2 {
+                if let (Ok(h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) {
+                    if h <= 29 && m <= 59 {
+                        return Some(format!("{h:02}:{m:02}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_broadcast_fields_from_infobox() {
+        let raw = r#"{{Infobox animanga/TVAnime
+|放送开始= 2026年6月21日
+|放送星期= 星期日
+|放送时间= 23:30（JST）
+|电视台= TOKYO MX
+|制片国家/地区= 日本
+}}"#;
+        let parsed = parse_infobox(raw);
+        assert_eq!(parsed.air_date.as_deref(), Some("2026-06-21"));
+        assert_eq!(parsed.broadcast_weekday, Some(7));
+        assert_eq!(parsed.broadcast_time.as_deref(), Some("23:30"));
+        assert_eq!(parsed.tv_station.as_deref(), Some("TOKYO MX"));
+        assert_eq!(parsed.origin_country_hint.as_deref(), Some("日本"));
+    }
 
     #[test]
     fn parses_multiline_infobox() {

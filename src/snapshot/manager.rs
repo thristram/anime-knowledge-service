@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 use crate::config::{AppConfig, SnapshotSourceMode};
 use crate::db::archive::ArchiveDb;
 use crate::db::registry::RegistryStore;
-use crate::ingest::bangumi::{build_archive_db, download_latest_bangumi_archive};
+use crate::ingest::bangumi::{build_archive_db_with_cutoff, download_latest_bangumi_archive};
 use crate::models::IngestRecord;
 use crate::snapshot::r2::{decompress_zstd_verified, R2Client, SnapshotManifest};
 
@@ -141,7 +141,13 @@ impl SnapshotManager {
             .config
             .staging_dir()
             .join(format!("{version}-{}.db", uuid::Uuid::new_v4()));
-        match build_archive_db(input_dir, &staged, version, mappings_json) {
+        match build_archive_db_with_cutoff(
+            input_dir,
+            &staged,
+            version,
+            mappings_json,
+            self.config.season_cutoff_day,
+        ) {
             Ok(counts) => {
                 let db = self.activate_staged_db(version, &staged).await?;
                 let manifest = if upload_r2 {

@@ -86,15 +86,16 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | `aks ingest fetch-bangumi [--upload-r2]` | Download latest `bangumi/Archive` release + `Fribb/anime-lists`, build `archive.db`, activate, and optionally push `.zst` to R2. |
 | `aks ingest sync-r2` | Fetch `manifest.json` from Cloudflare R2, download/verify/decompress if newer, and atomically swap. |
 | `aks doctor` | Print JSON status of the active snapshot, entity counts, and enabled providers. |
+| `aks schedule sync [--force]` | Sync upcoming/current anime broadcast schedule overlay (`GET /calendar` + `POST /v0/search/subjects`) into `registry`. |
 
 ## Documentation
 
 | Document | Purpose |
 | --- | --- |
 | [User Stories](docs/user-stories.md) | Personas, end-to-end flows, and the 《咒术回战》 walkthrough |
-| [Requirements](docs/requirements.md) | Functional (`FR-1`–`FR-8`) and non-functional requirements |
+| [Requirements](docs/requirements.md) | Functional (`FR-1`–`FR-9`) and non-functional requirements |
 | [Architecture](docs/architecture.md) | Dual SQLite design, retention rules, precedence, and degradation |
-| [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 9 MCP tools |
+| [API & MCP Contract](docs/api-contract.md) | Standardized DTOs, REST endpoints, OpenAPI, and 10 MCP tools |
 | [Postman Collection](docs/postman/anime-knowledge-service.postman_collection.json) | Importable Postman v2.1 collection covering all AKS REST & HTTP MCP APIs |
 | [Testing](docs/testing.md) | Test inventory, fixture strategy, and verification checklist |
 | [Backlog](docs/backlog.md) | Active planned milestones (Postgres RegistryStore, AHS/DownloadHelper, M4, auth layering) |
@@ -109,3 +110,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0005](docs/adr/0005-search-latency-romaji-normalization-and-codetables.md) | Search latency, Romaji normalization, Work root fix & official position tables |
 | [ADR 0006](docs/adr/0006-postgres-registry-store.md) | Optional shared `PostgresRegistryStore` on Neon Postgres |
 | [ADR 0007](docs/adr/0007-three-tier-auth-and-generic-oidc.md) | 3-tier auth & generic OIDC across AKS, AHS, and DownloadHelper |
+| [ADR 0008](docs/adr/0008-anime-broadcast-schedule-and-live-overlay.md) | Anime broadcast schedule, Schema v3 metadata & live overlay |

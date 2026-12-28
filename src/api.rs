@@ -17,12 +17,14 @@ use crate::config::SnapshotSourceMode;
 use crate::error::AksResult;
 use crate::mcp::{handle_mcp_http, McpRequest};
 use crate::models::{
-    ApiEnvelope, BatchSubjectsRequest, BatchSubjectsResponse, Character, Episode, EpisodesResponse,
-    HealthResponse, IngestStatusResponse, IngestTriggerRequest, IngestTriggerResponse, Person,
+    AnimeScheduleRequest, AnimeScheduleResponse, ApiEnvelope, BatchSubjectsRequest,
+    BatchSubjectsResponse, Character, Episode, EpisodesResponse, HealthResponse,
+    IngestStatusResponse, IngestTriggerRequest, IngestTriggerResponse, Person,
     PinCharacterPrimaryWorkRequest, PinCharacterPrimaryWorkResponse, ProposeWorksRequest,
     ProposeWorksResponse, ReadyResponse, ResolveExternalRequest, ResolveExternalResponse,
-    SearchRequest, SearchResponse, StatusResponse, Subject, SyncSubjectRequest,
-    SyncSubjectResponse, UpsertMappingRequest, UpsertMappingResponse, UpsertWorkRequest, Work,
+    ScheduleSyncRequest, ScheduleSyncResponse, SearchRequest, SearchResponse, StatusResponse,
+    Subject, SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest, UpsertMappingResponse,
+    UpsertWorkRequest, Work,
 };
 use crate::service::AksService;
 
@@ -51,8 +53,11 @@ use crate::service::AksService;
         get_character,
         pin_character_primary_work,
         resolve_external,
+        get_anime_schedule_post,
+        get_anime_schedule_get,
         ingest_status,
         ingest_trigger,
+        schedule_sync,
     )
 )]
 pub struct ApiDoc;
@@ -73,6 +78,10 @@ pub fn build_router(service: Arc<AksService>) -> Router {
         .route("/people/{person_id}", get(get_person))
         .route("/characters/{character_id}", get(get_character))
         .route("/resolve/external", post(resolve_external))
+        .route(
+            "/anime/schedule",
+            get(get_anime_schedule_get).post(get_anime_schedule_post),
+        )
         .layer(middleware::from_fn_with_state(
             (verifier.clone(), AuthTier::Read),
             require_tier,
@@ -97,6 +106,7 @@ pub fn build_router(service: Arc<AksService>) -> Router {
     let admin_routes = Router::new()
         .route("/admin/ingest/status", get(ingest_status))
         .route("/admin/ingest/trigger", post(ingest_trigger))
+        .route("/admin/schedule/sync", post(schedule_sync))
         .layer(middleware::from_fn_with_state(
             (verifier.clone(), AuthTier::Admin),
             require_tier,
@@ -433,6 +443,72 @@ async fn resolve_external(
         meta.warnings.push(w);
     }
     Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/anime/schedule", request_body = AnimeScheduleRequest, responses((status = 200, body = ApiEnvelope<AnimeScheduleResponse>)))]
+async fn get_anime_schedule_post(
+    State(service): State<Arc<AksService>>,
+    Json(req): Json<AnimeScheduleRequest>,
+) -> AksResult<Json<ApiEnvelope<AnimeScheduleResponse>>> {
+    let (meta, data) = service.get_anime_schedule(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleQueryParams {
+    years: Option<String>,
+    seasons: Option<String>,
+    premiere_months: Option<String>,
+    season_mode: Option<String>,
+    include_long_running: Option<bool>,
+    formats: Option<String>,
+    origin_countries: Option<String>,
+    weekdays: Option<String>,
+    include_nsfw: Option<bool>,
+    group_by: Option<String>,
+    sort_by: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[utoipa::path(get, path = "/v1/anime/schedule", responses((status = 200, body = ApiEnvelope<AnimeScheduleResponse>)))]
+async fn get_anime_schedule_get(
+    State(service): State<Arc<AksService>>,
+    Query(q): Query<ScheduleQueryParams>,
+) -> AksResult<Json<ApiEnvelope<AnimeScheduleResponse>>> {
+    let req = AnimeScheduleRequest {
+        years: split_csv(q.years.as_deref())
+            .into_iter()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect(),
+        seasons: split_csv(q.seasons.as_deref()),
+        premiere_months: split_csv(q.premiere_months.as_deref()),
+        season_mode: q.season_mode.unwrap_or_else(|| "AIRING".to_string()),
+        include_long_running: q.include_long_running.unwrap_or(false),
+        formats: split_csv(q.formats.as_deref()),
+        origin_countries: split_csv(q.origin_countries.as_deref()),
+        weekdays: split_csv(q.weekdays.as_deref())
+            .into_iter()
+            .filter_map(|s| s.parse::<u8>().ok())
+            .collect(),
+        include_nsfw: q.include_nsfw.unwrap_or(false),
+        group_by: q.group_by.unwrap_or_else(|| "NONE".to_string()),
+        sort_by: q.sort_by.unwrap_or_else(|| "AIR_DATE_ASC".to_string()),
+        limit: q.limit.unwrap_or(100),
+        offset: q.offset.unwrap_or(0),
+    };
+    let (meta, data) = service.get_anime_schedule(&req).await?;
+    Ok(Json(ApiEnvelope::new(meta, data)))
+}
+
+#[utoipa::path(post, path = "/v1/admin/schedule/sync", request_body = ScheduleSyncRequest, responses((status = 200, body = ScheduleSyncResponse)))]
+async fn schedule_sync(
+    State(service): State<Arc<AksService>>,
+    body: Option<Json<ScheduleSyncRequest>>,
+) -> AksResult<Json<ScheduleSyncResponse>> {
+    let force = body.map(|b| b.force).unwrap_or(false);
+    Ok(Json(service.sync_schedule_overlay(force).await?))
 }
 
 #[utoipa::path(get, path = "/v1/admin/ingest/status", responses((status = 200, body = IngestStatusResponse)))]

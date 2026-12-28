@@ -9,5 +9,6 @@ pub mod ingest;
 pub mod mcp;
 pub mod models;
 pub mod providers;
+pub mod schedule;
 pub mod service;
 pub mod snapshot;

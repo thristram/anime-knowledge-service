@@ -590,6 +590,79 @@
       ]
     },
     {
+      "name": "3b. Anime Broadcast Schedule",
+      "item": [
+        {
+          "name": "Query Anime Schedule (POST)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"seasons\": [\"2026-07\"],\n  \"seasonMode\": \"AIRING\",\n  \"formats\": [\"TV\"],\n  \"originCountries\": [\"JP\"],\n  \"includeLongRunning\": false,\n  \"includeNsfw\": false,\n  \"groupBy\": \"WEEKDAY\",\n  \"limit\": 100\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/anime/schedule",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "anime",
+                "schedule"
+              ]
+            },
+            "description": "Query anime broadcast schedule using OR-combined time filters (`years`, `seasons`, `premiereMonths`) and AND filters (`formats`, `originCountries`, `weekdays`, `includeLongRunning`, `includeNsfw`). Reads only local archive snapshot + synced `live_schedule_overlay`."
+          }
+        },
+        {
+          "name": "Query Anime Schedule (GET)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/anime/schedule?seasons=2026-07&seasonMode=AIRING&groupBy=WEEKDAY",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "anime",
+                "schedule"
+              ],
+              "query": [
+                {
+                  "key": "seasons",
+                  "value": "2026-07"
+                },
+                {
+                  "key": "seasonMode",
+                  "value": "AIRING",
+                  "description": "AIRING | DEBUT"
+                },
+                {
+                  "key": "groupBy",
+                  "value": "WEEKDAY",
+                  "description": "NONE | WEEKDAY"
+                }
+              ]
+            },
+            "description": "GET variant of the anime broadcast schedule query for convenient filtering from web/mobile clients."
+          }
+        }
+      ]
+    },
+    {
       "name": "4. Works (BL-2)",
       "item": [
         {
@@ -916,6 +989,40 @@
             },
             "description": "Spawns an async snapshot sync job (`target`: `all` | `r2` | `drop_folder`)."
           }
+        },
+        {
+          "name": "Sync Live Schedule Overlay",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"force\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/v1/admin/schedule/sync",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "admin",
+                "schedule",
+                "sync"
+              ]
+            },
+            "description": "Admin (Tier 3) out-of-band sync fetching Bangumi `GET /calendar` and `POST /v0/search/subjects` air-date window into `live_schedule_overlay`."
+          }
         }
       ]
     },
@@ -925,9 +1032,6 @@
         {
           "name": "MCP initialize",
           "request": {
-            "auth": {
-              "type": "noauth"
-            },
             "method": "POST",
             "header": [
               {
@@ -953,15 +1057,12 @@
                 "mcp"
               ]
             },
-            "description": "MCP handshake. Note: currently unauthenticated in server router (tracked in BL-7)."
+            "description": "MCP handshake. Protected by Tier 1 (`Read`) Bearer auth when auth is enabled."
           }
         },
         {
           "name": "MCP tools/list",
           "request": {
-            "auth": {
-              "type": "noauth"
-            },
             "method": "POST",
             "header": [
               {
@@ -987,15 +1088,12 @@
                 "mcp"
               ]
             },
-            "description": "Lists all 9 read-only AKS MCP tools and their input schemas."
+            "description": "Lists all 10 read-only AKS MCP tools and their input schemas."
           }
         },
         {
           "name": "MCP tools/call — aks_search",
           "request": {
-            "auth": {
-              "type": "noauth"
-            },
             "method": "POST",
             "header": [
               {
@@ -1024,11 +1122,38 @@
           }
         },
         {
+          "name": "MCP tools/call — aks_get_anime_schedule",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 6,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"aks_get_anime_schedule\",\n    \"arguments\": {\n      \"seasons\": [\"2026-07\"],\n      \"seasonMode\": \"AIRING\",\n      \"groupBy\": \"WEEKDAY\",\n      \"includeLongRunning\": false\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{base_url}}/mcp",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "mcp"
+              ]
+            }
+          }
+        },
+        {
           "name": "MCP tools/call — aks_get_character (groupByWork)",
           "request": {
-            "auth": {
-              "type": "noauth"
-            },
             "method": "POST",
             "header": [
               {
@@ -1059,9 +1184,6 @@
         {
           "name": "MCP tools/call — aks_get_status",
           "request": {
-            "auth": {
-              "type": "noauth"
-            },
             "method": "POST",
             "header": [
               {

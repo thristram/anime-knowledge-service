@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -14,13 +14,17 @@ use crate::db::{
     romaji_name_query_variants,
 };
 use crate::models::{
-    build_external_url, CharacterAppearanceEdge, CharacterSummary, CharacterWorkAppearance,
-    CreditEdge, Episode, ExternalRef, LocalizedNames, MappingStatus, PersonSummary,
-    PersonWorkCredit, RelationEdge, StaffEdge, SubjectCharacterEdge, SubjectSummary, TagCount,
-    VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
+    build_external_url, BroadcastInfo, CharacterAppearanceEdge, CharacterSummary,
+    CharacterWorkAppearance, CreditEdge, Episode, ExternalRef, LocalizedNames, MappingStatus,
+    PersonSummary, PersonWorkCredit, RelationEdge, StaffEdge, SubjectCharacterEdge, SubjectSummary,
+    TagCount, VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
+};
+use crate::schedule::{
+    compute_broadcast_info, matches_schedule_query, BroadcastComputeInput, NormalizedScheduleQuery,
+    ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
 };
 
-pub const ARCHIVE_SCHEMA_VERSION: &str = "2";
+pub const ARCHIVE_SCHEMA_VERSION: &str = "3";
 
 pub const ARCHIVE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -150,6 +154,32 @@ CREATE TABLE IF NOT EXISTS name_lookup (
 );
 CREATE INDEX IF NOT EXISTS idx_name_lookup_norm ON name_lookup(norm_text, entity_type);
 
+CREATE TABLE IF NOT EXISTS anime_schedule_meta (
+    aks_id TEXT PRIMARY KEY,
+    bgm_id INTEGER NOT NULL,
+    format TEXT NOT NULL,
+    nsfw INTEGER NOT NULL DEFAULT 0,
+    origin_country TEXT NOT NULL,
+    air_date TEXT,
+    air_year INTEGER,
+    premiere_month TEXT,
+    debut_season TEXT,
+    end_date TEXT,
+    end_season TEXT,
+    cour_count INTEGER,
+    run_type TEXT NOT NULL,
+    is_ongoing INTEGER NOT NULL DEFAULT 0,
+    broadcast_weekday INTEGER,
+    broadcast_time TEXT,
+    airing_seasons_json TEXT NOT NULL,
+    airing_seasons_truncated INTEGER NOT NULL DEFAULT 0,
+    schedule_tags_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sched_debut ON anime_schedule_meta(origin_country, format, debut_season);
+CREATE INDEX IF NOT EXISTS idx_sched_year ON anime_schedule_meta(origin_country, format, air_year);
+CREATE INDEX IF NOT EXISTS idx_sched_month ON anime_schedule_meta(origin_country, format, premiere_month);
+CREATE INDEX IF NOT EXISTS idx_sched_ongoing ON anime_schedule_meta(origin_country, format, is_ongoing);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS subjects_fts USING fts5(
     aks_id UNINDEXED,
     media_type UNINDEXED,
@@ -273,6 +303,8 @@ pub struct ArchiveDb {
     pub version: String,
     pub counts: ArchiveCounts,
     pub person_characters_available: bool,
+    pub has_schedule_meta: bool,
+    pub season_cutoff_day: u32,
     conn: Mutex<Connection>,
 }
 
@@ -316,11 +348,32 @@ impl ArchiveDb {
         let person_characters_available =
             person_characters_flag.as_deref() == Some("true") || counts.person_characters > 0;
 
+        let has_schedule_meta: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='anime_schedule_meta')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            == 1;
+        let season_cutoff_day: u32 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'season_cutoff_day'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|d| d.clamp(1, 25))
+            .unwrap_or(DEFAULT_SEASON_CUTOFF_DAY);
+
         Ok(Self {
             path: path.to_path_buf(),
             version,
             counts,
             person_characters_available,
+            has_schedule_meta,
+            season_cutoff_day,
             conn: Mutex::new(conn),
         })
     }
@@ -853,6 +906,7 @@ impl ArchiveDb {
                     score: r.get(11)?,
                     images: None,
                     external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
+                    broadcast: None,
                 },
             })
         })?;
@@ -1078,6 +1132,7 @@ impl ArchiveDb {
                         score: r.get(11)?,
                         images: None,
                         external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
+                        broadcast: None,
                     },
                 })
             })?
@@ -1155,6 +1210,7 @@ impl ArchiveDb {
                         score: r.get(16)?,
                         images: None,
                         external_refs: vec![bgm_ref("subject", s_bgm, "ARCHIVE_SNAPSHOT")],
+                        broadcast: None,
                     },
                 })
             })?
@@ -1265,6 +1321,7 @@ impl ArchiveDb {
                             score: r.get(11)?,
                             images: None,
                             external_refs: vec![bgm_ref("subject", s_bgm, "ARCHIVE_SNAPSHOT")],
+                            broadcast: None,
                         },
                         voice_actors: Vec::new(),
                     },
@@ -1681,6 +1738,30 @@ impl ArchiveDb {
     }
 
     pub fn raw_to_summary(&self, raw: &RawSubjectFull) -> SubjectSummary {
+        let broadcast = if raw.media_type == "ANIME" {
+            self.get_subject_broadcast(&raw.aks_id)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    Some(compute_broadcast_info(
+                        &BroadcastComputeInput {
+                            name: &raw.names.original,
+                            name_cn: raw.names.zh.as_deref(),
+                            tags: &raw.tags,
+                            air_date: raw.air_date.as_deref(),
+                            max_episode_air_date: None,
+                            total_episodes: raw.total_episodes,
+                            broadcast_weekday_hint: None,
+                            broadcast_time_hint: None,
+                            tv_station_hint: None,
+                            country_hint: None,
+                        },
+                        self.season_cutoff_day,
+                    ))
+                })
+        } else {
+            None
+        };
         SubjectSummary {
             id: raw.aks_id.clone(),
             work_id: None,
@@ -1692,7 +1773,236 @@ impl ArchiveDb {
             score: raw.score,
             images: None,
             external_refs: self.external_refs_for_bgm(raw.bgm_id),
+            broadcast,
         }
+    }
+
+    pub fn get_subject_broadcast(&self, aks_id: &str) -> Result<Option<BroadcastInfo>> {
+        if !self.has_schedule_meta {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let cutoff = self.season_cutoff_day;
+        let row = conn
+            .query_row(
+                "SELECT origin_country, air_year, premiere_month, debut_season, end_date,
+                        end_season, airing_seasons_json, airing_seasons_truncated, cour_count,
+                        run_type, is_ongoing, broadcast_weekday, broadcast_time, schedule_tags_json
+                 FROM anime_schedule_meta WHERE aks_id = ?1",
+                params![aks_id],
+                |r| {
+                    let airing_json: String = r.get(6)?;
+                    let tags_json: String = r.get(13)?;
+                    Ok(BroadcastInfo {
+                        origin_country: r.get(0)?,
+                        air_year: r.get(1)?,
+                        premiere_month: r.get(2)?,
+                        debut_season: r.get(3)?,
+                        end_date: r.get(4)?,
+                        end_season: r.get(5)?,
+                        airing_seasons: serde_json::from_str(&airing_json).unwrap_or_default(),
+                        airing_seasons_truncated: r.get::<_, i64>(7)? != 0,
+                        cour_count: r.get(8)?,
+                        run_type: r.get(9)?,
+                        is_ongoing: r.get::<_, i64>(10)? != 0,
+                        broadcast_weekday: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
+                        broadcast_time: r.get(12)?,
+                        season_cutoff_day: cutoff,
+                        schedule_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_subject_broadcasts_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, BroadcastInfo>> {
+        if !self.has_schedule_meta || aks_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let cutoff = self.season_cutoff_day;
+        let mut out = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT origin_country, air_year, premiere_month, debut_season, end_date,
+                    end_season, airing_seasons_json, airing_seasons_truncated, cour_count,
+                    run_type, is_ongoing, broadcast_weekday, broadcast_time, schedule_tags_json
+             FROM anime_schedule_meta WHERE aks_id = ?1",
+        )?;
+        for id in aks_ids {
+            let row = stmt
+                .query_row(params![id], |r| {
+                    let airing_json: String = r.get(6)?;
+                    let tags_json: String = r.get(13)?;
+                    Ok(BroadcastInfo {
+                        origin_country: r.get(0)?,
+                        air_year: r.get(1)?,
+                        premiere_month: r.get(2)?,
+                        debut_season: r.get(3)?,
+                        end_date: r.get(4)?,
+                        end_season: r.get(5)?,
+                        airing_seasons: serde_json::from_str(&airing_json).unwrap_or_default(),
+                        airing_seasons_truncated: r.get::<_, i64>(7)? != 0,
+                        cour_count: r.get(8)?,
+                        run_type: r.get(9)?,
+                        is_ongoing: r.get::<_, i64>(10)? != 0,
+                        broadcast_weekday: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
+                        broadcast_time: r.get(12)?,
+                        season_cutoff_day: cutoff,
+                        schedule_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    })
+                })
+                .optional()?;
+            if let Some(info) = row {
+                out.insert(id.clone(), info);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn query_anime_schedule(
+        &self,
+        q: &NormalizedScheduleQuery,
+        cutoff_day: u32,
+    ) -> Result<Vec<(SubjectSummary, BroadcastInfo, ScheduleMatchMeta)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut results = Vec::new();
+
+        if self.has_schedule_meta {
+            let effective_cutoff = self.season_cutoff_day;
+            let mut stmt = conn.prepare(
+                "SELECT s.aks_id, s.bgm_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
+                        s.aliases_json, s.air_date, s.total_episodes, s.score, s.nsfw,
+                        m.origin_country, m.air_year, m.premiere_month, m.debut_season,
+                        m.end_date, m.end_season, m.airing_seasons_json,
+                        m.airing_seasons_truncated, m.cour_count, m.run_type, m.is_ongoing,
+                        m.broadcast_weekday, m.broadcast_time, m.schedule_tags_json,
+                        wm.work_aks_id
+                 FROM anime_schedule_meta m
+                 JOIN subjects s ON s.aks_id = m.aks_id
+                 LEFT JOIN archive_work_members wm ON wm.subject_aks_id = s.aks_id
+                 WHERE s.media_type = 'ANIME'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let bgm_id: i64 = r.get(1)?;
+                let format: String = r.get(3)?;
+                let aliases_json: String = r.get(7)?;
+                let nsfw = r.get::<_, i64>(11)? != 0;
+                let airing_json: String = r.get(18)?;
+                let tags_json: String = r.get(25)?;
+                let info = BroadcastInfo {
+                    origin_country: r.get(12)?,
+                    air_year: r.get(13)?,
+                    premiere_month: r.get(14)?,
+                    debut_season: r.get(15)?,
+                    end_date: r.get(16)?,
+                    end_season: r.get(17)?,
+                    airing_seasons: serde_json::from_str(&airing_json).unwrap_or_default(),
+                    airing_seasons_truncated: r.get::<_, i64>(19)? != 0,
+                    cour_count: r.get(20)?,
+                    run_type: r.get(21)?,
+                    is_ongoing: r.get::<_, i64>(22)? != 0,
+                    broadcast_weekday: r.get::<_, Option<i64>>(23)?.map(|v| v as u8),
+                    broadcast_time: r.get(24)?,
+                    season_cutoff_day: effective_cutoff,
+                    schedule_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                };
+                let summary = SubjectSummary {
+                    id: r.get(0)?,
+                    work_id: r.get(26)?,
+                    media_type: r.get(2)?,
+                    format: format.clone(),
+                    names: LocalizedNames {
+                        original: r.get(4)?,
+                        zh: r.get(5)?,
+                        en: r.get(6)?,
+                        aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                    },
+                    air_date: r.get(8)?,
+                    total_episodes: r.get(9)?,
+                    score: r.get(10)?,
+                    images: None,
+                    external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
+                    broadcast: Some(info.clone()),
+                };
+                Ok((summary, info, format, nsfw))
+            })?;
+            for row in rows {
+                let (summary, info, format, nsfw) = row?;
+                if let Some(meta) = matches_schedule_query(&info, &format, nsfw, q) {
+                    results.push((summary, info, meta));
+                }
+            }
+        } else {
+            // Backwards-compatible fallback for older Schema v2 snapshots without anime_schedule_meta.
+            let mut stmt = conn.prepare(
+                "SELECT s.aks_id, s.bgm_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
+                        s.aliases_json, s.air_date, s.total_episodes, s.score, s.nsfw, s.tags_json,
+                        wm.work_aks_id
+                 FROM subjects s
+                 LEFT JOIN archive_work_members wm ON wm.subject_aks_id = s.aks_id
+                 WHERE s.media_type = 'ANIME' AND s.air_date IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let bgm_id: i64 = r.get(1)?;
+                let format: String = r.get(3)?;
+                let name: String = r.get(4)?;
+                let name_cn: Option<String> = r.get(5)?;
+                let name_en: Option<String> = r.get(6)?;
+                let aliases_json: String = r.get(7)?;
+                let air_date: Option<String> = r.get(8)?;
+                let total_episodes: Option<i64> = r.get(9)?;
+                let score: Option<f64> = r.get(10)?;
+                let nsfw = r.get::<_, i64>(11)? != 0;
+                let tags_json: String = r.get(12)?;
+                let tags: Vec<TagCount> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let info = compute_broadcast_info(
+                    &BroadcastComputeInput {
+                        name: &name,
+                        name_cn: name_cn.as_deref(),
+                        tags: &tags,
+                        air_date: air_date.as_deref(),
+                        max_episode_air_date: None,
+                        total_episodes,
+                        broadcast_weekday_hint: None,
+                        broadcast_time_hint: None,
+                        tv_station_hint: None,
+                        country_hint: None,
+                    },
+                    cutoff_day,
+                );
+                let summary = SubjectSummary {
+                    id: r.get(0)?,
+                    work_id: r.get(13)?,
+                    media_type: r.get(2)?,
+                    format: format.clone(),
+                    names: LocalizedNames {
+                        original: name,
+                        zh: name_cn,
+                        en: name_en,
+                        aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                    },
+                    air_date,
+                    total_episodes,
+                    score,
+                    images: None,
+                    external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
+                    broadcast: Some(info.clone()),
+                };
+                Ok((summary, info, format, nsfw))
+            })?;
+            for row in rows {
+                let (summary, info, format, nsfw) = row?;
+                if let Some(meta) = matches_schedule_query(&info, &format, nsfw, q) {
+                    results.push((summary, info, meta));
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn external_refs_for_bgm(&self, bgm_id: i64) -> Vec<ExternalRef> {

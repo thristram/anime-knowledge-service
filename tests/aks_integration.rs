@@ -326,6 +326,8 @@ fn make_config(
         max_body_bytes: 2 * 1024 * 1024,
         snapshot_source: mode,
         snapshot_poll_seconds: 0,
+        season_cutoff_day: 10,
+        schedule_sync_interval_seconds: 0,
         bangumi_archive_release_url: String::new(),
         fribb_anime_lists_url: String::new(),
         r2,
@@ -667,7 +669,7 @@ async fn full_m1_m2_end_to_end() {
     )
     .await
     .unwrap();
-    assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 10);
 
     let call = handle_mcp_request(&service, McpRequest {
         jsonrpc: Some("2.0".into()), id: Some(json!(3)), method: "tools/call".into(),
@@ -1112,6 +1114,8 @@ async fn bl9_search_romaji_codetables_and_work_root_selection() {
         max_body_bytes: 2 * 1024 * 1024,
         snapshot_source: SnapshotSourceMode::Local,
         snapshot_poll_seconds: 0,
+        season_cutoff_day: 10,
+        schedule_sync_interval_seconds: 0,
         bangumi_archive_release_url: String::new(),
         fribb_anime_lists_url: String::new(),
         r2: None,
@@ -1512,4 +1516,256 @@ async fn bl7_three_tier_auth_oidc_jwks_and_mcp_protection() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn schedule_api_broadcast_tags_and_live_overlay() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+
+    // Fixture covering:
+    // 50001: 12-ep JP TV premiering 2026-06-21 -> 2026-07 (cutoff=10)
+    // 50002: 24-ep JP TV premiering 2026-07-05 -> MULTI_COUR (2026-07 + 2026-10)
+    // 50003: Ongoing JP TV long-running (1996-01-08) -> LONG_RUNNING + ONGOING
+    // 50004: CN donghua TV (2026-07-02) -> originCountry CN (filtered out by default)
+    // 50005: JP MOVIE (2026-07-10) -> format MOVIE (filtered out by default)
+    let subjects = [
+        json!({
+            "id": 50001, "type": 2, "platform": 1, "name": "夏のテストアニメ", "name_cn": "夏日测试动画",
+            "date": "2026-06-21", "eps": 12, "score": 8.0, "nsfw": false,
+            "infobox": "{{Infobox animanga/TVAnime\n|放送开始= 2026年6月21日\n|放送星期= 星期日\n|放送时间= 23:30\n|电视台= TOKYO MX\n}}",
+            "tags": [{"name": "日本动画", "count": 50}]
+        }),
+        json!({
+            "id": 50002, "type": 2, "platform": 1, "name": "二期クールテスト", "name_cn": "半年番测试",
+            "date": "2026-07-05", "eps": 24, "score": 8.5, "nsfw": false,
+            "infobox": "{{Infobox animanga/TVAnime\n|放送星期= 星期三\n|放送时间= 22:00\n}}",
+            "tags": [{"name": "TV", "count": 20}]
+        }),
+        json!({
+            "id": 50003, "type": 2, "platform": 1, "name": "名探偵テスト", "name_cn": "超长篇测试",
+            "date": "1996-01-08", "nsfw": false,
+            "infobox": "{{Infobox animanga/TVAnime\n|放送星期= 星期六\n}}",
+            "tags": [{"name": "日本动画", "count": 100}]
+        }),
+        json!({
+            "id": 50004, "type": 2, "platform": 1, "name": "修仙测试", "name_cn": "修仙测试",
+            "date": "2026-07-02", "eps": 12, "score": 7.5, "nsfw": false,
+            "tags": [{"name": "国漫", "count": 100}]
+        }),
+        json!({
+            "id": 50005, "type": 2, "platform": 2, "name": "劇場版テスト", "name_cn": "剧场版测试",
+            "date": "2026-07-10", "eps": 1, "score": 8.8, "nsfw": false,
+            "tags": [{"name": "日本动画", "count": 80}]
+        }),
+    ];
+    let subject_lines = subjects
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(archive_dir.join("subject.jsonlines"), subject_lines).unwrap();
+    std::fs::write(archive_dir.join("episode.jsonlines"), "").unwrap();
+    std::fs::write(archive_dir.join("person.jsonlines"), "").unwrap();
+    std::fs::write(archive_dir.join("character.jsonlines"), "").unwrap();
+
+    // Mock Bangumi /calendar & /v0/search/subjects returning brand-new anime 59999 not in snapshot
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_base = format!("http://{}", listener.local_addr().unwrap());
+    let bgm_mock = Router::new()
+        .route(
+            "/calendar",
+            axum::routing::get(|| async {
+                Json(json!([{
+                    "weekday": { "id": 5 },
+                    "items": [{
+                        "id": 59999,
+                        "type": 2,
+                        "name": "新作ライブアニメ",
+                        "name_cn": "最新未入库新番",
+                        "air_date": "2026-07-03",
+                        "rating": { "score": 7.9 },
+                        "images": { "common": "https://img.example/59999.jpg" }
+                    }]
+                }]))
+            }),
+        )
+        .route(
+            "/v0/search/subjects",
+            axum::routing::post(|| async { Json(json!({ "data": [] })) }),
+        );
+    let _mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, bgm_mock).await;
+    });
+
+    let data_root = tmp.path().join("data");
+    std::fs::create_dir_all(&data_root).unwrap();
+    let cfg = make_config(
+        &data_root,
+        mock_base,
+        "http://127.0.0.1:9".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        None,
+        None,
+        SnapshotSourceMode::Local,
+    );
+    let registry = Arc::new(SqliteRegistryStore::open_in_memory().unwrap());
+    let snapshots = Arc::new(SnapshotManager::new(cfg.clone(), registry.clone()).unwrap());
+    snapshots.initialize().await.unwrap();
+    snapshots
+        .build_and_activate_local(&archive_dir, "2026-12-27-sched", None, false)
+        .await
+        .unwrap();
+    let service = Arc::new(AksService::new(cfg, snapshots, registry));
+    let app = build_router(service);
+
+    // 1. /v1/subjects/:id includes broadcast object & scheduleTags
+    let s1_id = aks_subject_id_from_bgm(50001);
+    let (st, s1) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/subjects/{s1_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s1["data"]["broadcast"]["debutSeason"], "2026-07");
+    assert_eq!(s1["data"]["broadcast"]["premiereMonth"], "2026-06");
+    assert_eq!(s1["data"]["broadcast"]["broadcastWeekday"], 7);
+    assert_eq!(s1["data"]["broadcast"]["broadcastTime"], "23:30");
+    assert_eq!(s1["data"]["broadcast"]["originCountry"], "JP");
+    assert_eq!(s1["data"]["broadcast"]["runType"], "SINGLE_COUR");
+
+    // 2. 2026-07 default TV JP schedule excludes CN, MOVIE, LONG_RUNNING
+    let (st, july) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/anime/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "seasons": ["2026-07"], "groupBy": "WEEKDAY" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(july["data"]["total"], 2);
+    assert_eq!(july["data"]["seasonCutoffDay"], 10);
+    assert_eq!(july["data"]["byWeekday"]["7"].as_array().unwrap().len(), 1);
+    assert_eq!(july["data"]["byWeekday"]["3"].as_array().unwrap().len(), 1);
+
+    // 3. 2026-10 AIRING includes 24-ep show with isContinuing=true; DEBUT excludes it
+    let (st, oct_air) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/anime/schedule?seasons=2026-10&seasonMode=AIRING")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oct_air["data"]["total"], 1);
+    assert_eq!(oct_air["data"]["items"][0]["isContinuing"], true);
+
+    let (st, oct_debut) = send_json(
+        &app,
+        Request::builder()
+            .uri("/v1/anime/schedule?seasons=2026-10&seasonMode=DEBUT")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oct_debut["data"]["total"], 0);
+
+    // 4. includeLongRunning=true adds 50003
+    let (st, oct_lr) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/anime/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "seasons": ["2026-10"], "includeLongRunning": true }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oct_lr["data"]["total"], 2);
+
+    // 5. premiereMonths=["2026-06"] hits 50001
+    let (st, june) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/anime/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "premiereMonths": ["2026-06"] }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(june["data"]["total"], 1);
+
+    // 6. Sync live_schedule_overlay -> brand-new 59999 appears immediately in schedule query
+    let (st, sync_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/admin/schedule/sync")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "force": true }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_res["upserted"], 1);
+
+    let (st, july_after) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/anime/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "seasons": ["2026-07"] }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(july_after["data"]["total"], 3);
+    assert!(july_after["data"]["overlaySyncedAt"].is_string());
+
+    // 7. MCP tool aks_get_anime_schedule works
+    let (st, mcp_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "aks_get_anime_schedule",
+                        "arguments": { "seasons": ["2026-07"] }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        mcp_res["result"]["structuredContent"]["schedule"]["total"],
+        3
+    );
 }

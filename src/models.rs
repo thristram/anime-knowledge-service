@@ -165,6 +165,28 @@ pub struct TagCount {
     pub count: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BroadcastInfo {
+    pub origin_country: String,
+    pub air_year: Option<i32>,
+    pub premiere_month: Option<String>,
+    pub debut_season: Option<String>,
+    pub end_date: Option<String>,
+    pub end_season: Option<String>,
+    #[serde(default)]
+    pub airing_seasons: Vec<String>,
+    pub airing_seasons_truncated: bool,
+    pub cour_count: Option<i64>,
+    pub run_type: String,
+    pub is_ongoing: bool,
+    pub broadcast_weekday: Option<u8>,
+    pub broadcast_time: Option<String>,
+    pub season_cutoff_day: u32,
+    #[serde(default)]
+    pub schedule_tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectSummary {
@@ -179,6 +201,8 @@ pub struct SubjectSummary {
     pub images: Option<ImageSet>,
     #[serde(default)]
     pub external_refs: Vec<ExternalRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broadcast: Option<BroadcastInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -307,6 +331,8 @@ pub struct Subject {
     pub characters: Option<Vec<SubjectCharacterEdge>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<WorkSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broadcast: Option<BroadcastInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -739,4 +765,126 @@ pub struct ReadyResponse {
     pub archive_ok: bool,
     pub registry_ok: bool,
     pub providers_configured: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeScheduleRequest {
+    #[serde(default)]
+    pub years: Vec<i32>,
+    #[serde(default)]
+    pub seasons: Vec<String>,
+    #[serde(default)]
+    pub premiere_months: Vec<String>,
+    #[serde(default = "default_season_mode")]
+    pub season_mode: String,
+    #[serde(default)]
+    pub include_long_running: bool,
+    #[serde(default)]
+    pub formats: Vec<String>,
+    #[serde(default)]
+    pub origin_countries: Vec<String>,
+    #[serde(default)]
+    pub weekdays: Vec<u8>,
+    #[serde(default)]
+    pub include_nsfw: bool,
+    #[serde(default = "default_group_by")]
+    pub group_by: String,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_schedule_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+fn default_season_mode() -> String {
+    "AIRING".to_string()
+}
+
+fn default_group_by() -> String {
+    "NONE".to_string()
+}
+
+fn default_sort_by() -> String {
+    "AIR_DATE_ASC".to_string()
+}
+
+fn default_schedule_limit() -> usize {
+    100
+}
+
+impl Default for AnimeScheduleRequest {
+    fn default() -> Self {
+        Self {
+            years: Vec::new(),
+            seasons: Vec::new(),
+            premiere_months: Vec::new(),
+            season_mode: default_season_mode(),
+            include_long_running: false,
+            formats: Vec::new(),
+            origin_countries: Vec::new(),
+            weekdays: Vec::new(),
+            include_nsfw: false,
+            group_by: default_group_by(),
+            sort_by: default_sort_by(),
+            limit: default_schedule_limit(),
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedScheduleFilters {
+    pub years: Vec<i32>,
+    pub seasons: Vec<String>,
+    pub premiere_months: Vec<String>,
+    pub season_mode: String,
+    pub include_long_running: bool,
+    pub formats: Vec<String>,
+    pub origin_countries: Vec<String>,
+    pub weekdays: Vec<u8>,
+    pub include_nsfw: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleItem {
+    pub subject: SubjectSummary,
+    pub is_continuing: bool,
+    pub matched_seasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeScheduleResponse {
+    pub season_cutoff_day: u32,
+    pub overlay_synced_at: Option<String>,
+    pub applied_filters: AppliedScheduleFilters,
+    pub total: usize,
+    pub items: Vec<ScheduleItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_weekday: Option<std::collections::BTreeMap<String, Vec<ScheduleItem>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_season: Option<std::collections::BTreeMap<String, Vec<ScheduleItem>>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSyncRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSyncResponse {
+    pub skipped: bool,
+    pub calendar_count: usize,
+    pub search_window_count: usize,
+    pub upserted: usize,
+    pub window_start: String,
+    pub window_end: String,
+    pub synced_at: String,
 }

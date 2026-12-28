@@ -174,6 +174,8 @@ pub struct AppConfig {
     pub max_body_bytes: usize,
     pub snapshot_source: SnapshotSourceMode,
     pub snapshot_poll_seconds: u64,
+    pub season_cutoff_day: u32,
+    pub schedule_sync_interval_seconds: u64,
     pub bangumi_archive_release_url: String,
     pub fribb_anime_lists_url: String,
     pub r2: Option<R2Config>,
@@ -191,6 +193,12 @@ impl AppConfig {
         let max_body_bytes = env_parse("AKS_MAX_BODY_BYTES", 2 * 1024 * 1024usize);
         let snapshot_source = SnapshotSourceMode::from_str(&env_or("SNAPSHOT_SOURCE", "local"))?;
         let snapshot_poll_seconds = env_parse("SNAPSHOT_POLL_SECONDS", 0u64);
+        let season_cutoff_day = env_parse(
+            "AKS_SEASON_CUTOFF_DAY",
+            crate::schedule::DEFAULT_SEASON_CUTOFF_DAY,
+        )
+        .clamp(1, 25);
+        let schedule_sync_interval_seconds = env_parse("SCHEDULE_SYNC_INTERVAL_SECONDS", 0u64);
         let bangumi_archive_release_url = env_or(
             "BANGUMI_ARCHIVE_RELEASE_URL",
             "https://api.github.com/repos/bangumi/Archive/releases/latest",
@@ -212,6 +220,8 @@ impl AppConfig {
             max_body_bytes,
             snapshot_source,
             snapshot_poll_seconds,
+            season_cutoff_day,
+            schedule_sync_interval_seconds,
             bangumi_archive_release_url,
             fribb_anime_lists_url,
             r2,

@@ -49,6 +49,14 @@
 - Allow manual overrides in `registry.db` (`PUT /v1/works/{workId}` and `PUT /v1/characters/{characterId}/primary-work`) that survive snapshot rebuilds without hiding objective appearances.
 - Retain `POST /v1/works/propose` for on-demand proposal inspection (always `reviewRequired: true`).
 
+### FR-9 — Anime Broadcast Schedule, Multi-Cour Tags & Live Overlay
+- Compute and expose first-class `broadcast` metadata (`BroadcastInfo`) on `Subject` and `SubjectSummary` (`originCountry`, `airYear`, `premiereMonth`, `debutSeason`, `endDate`, `endSeason`, `airingSeasons`, `airingSeasonsTruncated`, `courCount`, `runType`, `isOngoing`, `broadcastWeekday`, `broadcastTime`, `seasonCutoffDay`, `scheduleTags`).
+- Use a configurable early-premiere cutoff day (`AKS_SEASON_CUTOFF_DAY`, default `10`) so e.g. June 21 premieres map to the July (`YYYY-07`) cour while December ≥ 10 premieres roll into `(year+1)-01`.
+- Persist precomputed `anime_schedule_meta` in Archive Schema v3 (with automatic on-the-fly fallback for v2 snapshots).
+- Provide `POST /v1/anime/schedule`, `GET /v1/anime/schedule`, and read-only MCP `aks_get_anime_schedule` supporting union (OR) queries across `years[]`, `seasons[]`, and `premiereMonths[]`, intersected with `formats` (default `["TV"]`), `originCountries` (default `["JP"]`), `weekdays`, `includeNsfw` (`false`), and `includeLongRunning` (`false`).
+- Support `seasonMode` (`"AIRING"` default returning cross-season continuations with contextual `isContinuing: true`, or `"DEBUT"`), and `groupBy` (`"NONE"`, `"WEEKDAY"`, `"SEASON"`).
+- Maintain a lightweight `live_schedule_overlay` table in `RegistryStore` (SQLite + Postgres), synced out-of-band from Bangumi `/calendar` + `/v0/search/subjects` via `POST /v1/admin/schedule/sync`, `aks schedule sync`, or `SCHEDULE_SYNC_INTERVAL_SECONDS`. Schedule queries MUST never block on live Bangumi or TMDB calls.
+
 ## Non-Functional Requirements
 
 - **Zero LLM dependency**: No local model runtime, Ollama, or LLM API calls required for startup, `/ready`, or any endpoint.

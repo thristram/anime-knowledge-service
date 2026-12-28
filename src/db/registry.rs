@@ -9,8 +9,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    build_external_url, Episode, ExternalRef, ExternalRefMeta, IngestRecord, MappingStatus,
-    Subject, Work,
+    build_external_url, BroadcastInfo, Episode, ExternalRef, ExternalRefMeta, IngestRecord,
+    MappingStatus, Subject, SubjectSummary, Work,
 };
 
 const REGISTRY_SCHEMA_SQL: &str = r#"
@@ -93,7 +93,26 @@ CREATE TABLE IF NOT EXISTS character_work_pins (
     updated_by TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS live_schedule_overlay (
+    aks_id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleOverlayEntry {
+    pub subject: SubjectSummary,
+    pub broadcast: BroadcastInfo,
+    pub nsfw: bool,
+    pub source: String,
+    pub synced_at: String,
+    pub expires_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -356,6 +375,13 @@ pub trait RegistryStore: Send + Sync {
         }
         Ok(out)
     }
+
+    async fn upsert_schedule_overlay_batch(
+        &self,
+        entries: &[ScheduleOverlayEntry],
+    ) -> Result<usize>;
+    async fn list_schedule_overlay(&self) -> Result<(Vec<ScheduleOverlayEntry>, Option<String>)>;
+    async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>>;
 }
 
 pub struct SqliteRegistryStore {
@@ -997,6 +1023,78 @@ impl RegistryStore for SqliteRegistryStore {
             summary.character_pins_imported += 1;
         }
         Ok(summary)
+    }
+
+    async fn upsert_schedule_overlay_batch(
+        &self,
+        entries: &[ScheduleOverlayEntry],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "INSERT INTO live_schedule_overlay (aks_id, payload_json, source, synced_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(aks_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                source = excluded.source,
+                synced_at = excluded.synced_at,
+                expires_at = excluded.expires_at",
+        )?;
+        for entry in entries {
+            let payload = serde_json::to_string(entry)?;
+            stmt.execute(params![
+                entry.subject.id,
+                payload,
+                entry.source,
+                entry.synced_at,
+                entry.expires_at
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    async fn list_schedule_overlay(&self) -> Result<(Vec<ScheduleOverlayEntry>, Option<String>)> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json, synced_at FROM live_schedule_overlay WHERE expires_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        let mut latest_sync: Option<String> = None;
+        for row in rows {
+            let (json, synced_at) = row?;
+            if let Ok(entry) = serde_json::from_str::<ScheduleOverlayEntry>(&json) {
+                if latest_sync
+                    .as_deref()
+                    .map(|l| synced_at.as_str() > l)
+                    .unwrap_or(true)
+                {
+                    latest_sync = Some(synced_at);
+                }
+                out.push(entry);
+            }
+        }
+        Ok((out, latest_sync))
+    }
+
+    async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT MAX(synced_at) FROM live_schedule_overlay",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 }
 

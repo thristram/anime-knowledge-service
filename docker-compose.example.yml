@@ -41,6 +41,11 @@ services:
       SNAPSHOT_SOURCE: r2
       SNAPSHOT_POLL_SECONDS: 3600
 
+      # Anime broadcast schedule (cutoff day for early-airing seasonal anime)
+      AKS_SEASON_CUTOFF_DAY: 10
+      # Optional background live overlay sync interval in seconds (e.g. 21600 = 6h; 0 disables)
+      # SCHEDULE_SYNC_INTERVAL_SECONDS: 21600
+
       # Cloudflare R2 (account-level S3 API endpoint, no trailing bucket name)
       R2_ENDPOINT: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
       R2_BUCKET: "aks-snapshots"

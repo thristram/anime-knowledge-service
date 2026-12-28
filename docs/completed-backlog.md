@@ -4,6 +4,17 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## Anime Broadcast Schedule, Schema v3 & Live Overlay *(Implemented & Verified)*
+
+> **Status**: Implemented in `src/schedule.rs`, `src/bangumi/infobox.rs`, `src/models.rs`, `src/config.rs`, `src/db/archive.rs` (Schema v3), `src/ingest/bangumi.rs`, `src/db/registry.rs`, `src/db/postgres_registry.rs`, `src/providers/bangumi.rs`, `src/service.rs`, `src/api.rs`, `src/mcp.rs`, and `src/main.rs`. See [ADR 0008](adr/0008-anime-broadcast-schedule-and-live-overlay.md).
+
+- Added configurable `AKS_SEASON_CUTOFF_DAY` (default `10`) for early-airing seasonal anime attribution (e.g., `2026-06-21` maps to `2026-07` debut season while preserving `premiereMonth: "2026-06"`).
+- Added Schema v3 `anime_schedule_meta` table (with automatic Schema v2 fallback) and first-class `Subject.broadcast` metadata (`runType`, `courCount`, `airingSeasons`, `airingSeasonsTruncated`, `isOngoing`, `scheduleTags`).
+- Added Tier 1 `POST /v1/anime/schedule` & `GET /v1/anime/schedule` (OR-combined `years`/`seasons`/`premiereMonths`, AND defaults `formats=["TV"]`, `originCountries=["JP"]`, `seasonMode="AIRING"|"DEBUT"`, `includeLongRunning=false`, `groupBy="WEEKDAY"|"NONE"`) and 10th MCP tool `aks_get_anime_schedule`.
+- Added `live_schedule_overlay` in both SQLite and Neon Postgres (`UNNEST` batch upsert) synced out-of-band via Tier 3 `POST /v1/admin/schedule/sync`, CLI `aks schedule sync [--force]`, or optional `SCHEDULE_SYNC_INTERVAL_SECONDS` ticker (Bangumi `GET /calendar` + `POST /v0/search/subjects`).
+
+---
+
 ## BL-1 — `PostgresRegistryStore` (Shared Multi-Node Registry on Neon Postgres) *(Implemented & Verified)*
 
 > **Status**: Implemented in `src/db/postgres_registry.rs`, `src/db/registry.rs`, `src/config.rs`, and `src/main.rs` (`aks registry export/import/export-http`). Verified live against Neon Postgres project `aks-registry` (`square-sound-18702099`, `aws-us-east-2`, Postgres 18). See [ADR 0006](adr/0006-postgres-registry-store.md).

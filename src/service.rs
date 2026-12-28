@@ -1,21 +1,24 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+use chrono::{Duration, Utc};
 
 use crate::bangumi::codetables::is_strong_work_relation;
 use crate::config::{AppConfig, SnapshotSourceMode};
-use crate::db::registry::RegistryStore;
+use crate::db::registry::{RegistryStore, ScheduleOverlayEntry};
 use crate::error::{AksError, AksResult};
 use crate::identity::{
     aks_episode_id_from_bgm, aks_subject_id_from_bgm, aks_work_id, decode_legacy_bgm_id,
     encode_legacy_bgm_id,
 };
 use crate::models::{
-    build_external_url, BatchSubjectsRequest, BatchSubjectsResponse, Capabilities, Character,
-    EntityCounts, Episode, EpisodesResponse, ExternalRef, Freshness, IngestStatusResponse,
-    LocalizedNames, MappingStatus, Page, Person, PersonCapabilities,
-    PinCharacterPrimaryWorkRequest, PinCharacterPrimaryWorkResponse, ProposeWorksRequest,
-    ProposeWorksResponse, ReadyResponse, ResolveExternalRequest, ResolveExternalResponse,
-    ResolvedExternalItem, ResponseMeta, SearchHit, SearchRequest, SearchResponse, StatusResponse,
+    build_external_url, AnimeScheduleRequest, AnimeScheduleResponse, AppliedScheduleFilters,
+    BatchSubjectsRequest, BatchSubjectsResponse, Capabilities, Character, EntityCounts, Episode,
+    EpisodesResponse, ExternalRef, Freshness, IngestStatusResponse, LocalizedNames, MappingStatus,
+    Page, Person, PersonCapabilities, PinCharacterPrimaryWorkRequest,
+    PinCharacterPrimaryWorkResponse, ProposeWorksRequest, ProposeWorksResponse, ReadyResponse,
+    ResolveExternalRequest, ResolveExternalResponse, ResolvedExternalItem, ResponseMeta,
+    ScheduleItem, ScheduleSyncResponse, SearchHit, SearchRequest, SearchResponse, StatusResponse,
     Subject, SubjectSummary, SyncSubjectRequest, SyncSubjectResponse, UpsertMappingRequest,
     UpsertMappingResponse, UpsertWorkRequest, Work, WorkMember, WorkProposal, WorkProposalMember,
     WorkSummary,
@@ -24,6 +27,10 @@ use crate::providers::bangumi::BangumiLiveClient;
 use crate::providers::mal::JikanLiveClient;
 use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
 use crate::providers::tmdb::TmdbLiveClient;
+use crate::schedule::{
+    compute_broadcast_info, current_season, date_window_for_seasons, matches_schedule_query,
+    next_season, normalize_schedule_query, BroadcastComputeInput,
+};
 use crate::snapshot::manager::SnapshotManager;
 
 pub struct AksService {
@@ -358,6 +365,7 @@ impl AksService {
                     score: subj.score,
                     images: subj.images.clone(),
                     external_refs: subj.external_refs.clone(),
+                    broadcast: subj.broadcast.clone(),
                 };
                 results.push(SearchHit {
                     entity_type: "SUBJECT".to_string(),
@@ -414,19 +422,48 @@ impl AksService {
                     .as_ref()
                     .map(|a| a.external_refs_for_bgm(raw.bgm_id))
                     .unwrap_or_default();
+                let broadcast = if raw.media_type == "ANIME" {
+                    archive
+                        .as_ref()
+                        .and_then(|a| a.get_subject_broadcast(&raw.aks_id).ok().flatten())
+                        .or_else(|| {
+                            let cutoff = archive
+                                .as_ref()
+                                .map(|a| a.season_cutoff_day)
+                                .unwrap_or(self.config.season_cutoff_day);
+                            Some(compute_broadcast_info(
+                                &BroadcastComputeInput {
+                                    name: &raw.names.original,
+                                    name_cn: raw.names.zh.as_deref(),
+                                    tags: &raw.tags,
+                                    air_date: raw.air_date.as_deref(),
+                                    max_episode_air_date: None,
+                                    total_episodes: raw.total_episodes,
+                                    broadcast_weekday_hint: None,
+                                    broadcast_time_hint: None,
+                                    tv_station_hint: None,
+                                    country_hint: None,
+                                },
+                                cutoff,
+                            ))
+                        })
+                } else {
+                    None
+                };
+                let work_id = match self
+                    .registry
+                    .get_work_id_for_subject(&raw.aks_id)
+                    .await
+                    .unwrap_or(None)
+                {
+                    Some(wid) => Some(wid),
+                    None => archive
+                        .as_ref()
+                        .and_then(|a| a.get_work_id_for_subject(&raw.aks_id).ok().flatten()),
+                };
                 let s = Subject {
                     id: raw.aks_id.clone(),
-                    work_id: match self
-                        .registry
-                        .get_work_id_for_subject(&raw.aks_id)
-                        .await
-                        .unwrap_or(None)
-                    {
-                        Some(wid) => Some(wid),
-                        None => archive
-                            .as_ref()
-                            .and_then(|a| a.get_work_id_for_subject(&raw.aks_id).ok().flatten()),
-                    },
+                    work_id,
                     media_type: raw.media_type,
                     format: raw.format,
                     names: raw.names,
@@ -446,6 +483,7 @@ impl AksService {
                     staff: None,
                     characters: None,
                     work: None,
+                    broadcast,
                 };
                 if cached_live.is_some() {
                     freshness = Freshness::CachedLive;
@@ -656,6 +694,16 @@ impl AksService {
         let want_rels = want("relations");
         let want_staff = want("staff");
         let want_chars = want("characters");
+        let mut broadcast_map = match &archive {
+            Some(arc) => arc
+                .get_subject_broadcasts_batch(&canonical_ids)
+                .unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        let fallback_cutoff = archive
+            .as_ref()
+            .map(|a| a.season_cutoff_day)
+            .unwrap_or(self.config.season_cutoff_day);
 
         for subject_id in canonical_ids {
             let cached_live = live_subj_map.remove(&subject_id);
@@ -675,6 +723,27 @@ impl AksService {
                             .as_ref()
                             .and_then(|a| a.get_work_id_for_subject(&raw.aks_id).ok().flatten())
                     });
+                    let broadcast = if raw.media_type == "ANIME" {
+                        broadcast_map.remove(&raw.aks_id).or_else(|| {
+                            Some(compute_broadcast_info(
+                                &BroadcastComputeInput {
+                                    name: &raw.names.original,
+                                    name_cn: raw.names.zh.as_deref(),
+                                    tags: &raw.tags,
+                                    air_date: raw.air_date.as_deref(),
+                                    max_episode_air_date: None,
+                                    total_episodes: raw.total_episodes,
+                                    broadcast_weekday_hint: None,
+                                    broadcast_time_hint: None,
+                                    tv_station_hint: None,
+                                    country_hint: None,
+                                },
+                                fallback_cutoff,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
                     let s = Subject {
                         id: raw.aks_id,
                         work_id,
@@ -697,6 +766,7 @@ impl AksService {
                         staff: None,
                         characters: None,
                         work: None,
+                        broadcast,
                     };
                     (s, Some(raw.bgm_id))
                 }
@@ -1838,6 +1908,353 @@ impl AksService {
                 primary_work_source: status_str.to_string(),
             },
         ))
+    }
+
+    pub async fn get_anime_schedule(
+        &self,
+        req: &AnimeScheduleRequest,
+    ) -> AksResult<(ResponseMeta, AnimeScheduleResponse)> {
+        let archive = self.snapshots.current().await;
+        let version = archive.as_ref().map(|a| a.version.clone());
+        let cutoff_day = archive
+            .as_ref()
+            .filter(|a| a.has_schedule_meta)
+            .map(|a| a.season_cutoff_day)
+            .unwrap_or(self.config.season_cutoff_day);
+
+        let q = normalize_schedule_query(req, cutoff_day);
+        let (overlay_entries, overlay_synced_at) = self
+            .registry
+            .list_schedule_overlay()
+            .await
+            .unwrap_or_default();
+
+        // Merge archive snapshot matches with fresh live_schedule_overlay rows.
+        let mut by_id: HashMap<String, (SubjectSummary, crate::schedule::ScheduleMatchMeta)> =
+            HashMap::new();
+        if let Some(arc) = &archive {
+            for (summary, _info, match_meta) in arc.query_anime_schedule(&q, cutoff_day)? {
+                by_id.insert(summary.id.clone(), (summary, match_meta));
+            }
+        }
+
+        let mut overlay_used = false;
+        for ov in overlay_entries {
+            if let Some(match_meta) =
+                matches_schedule_query(&ov.broadcast, &ov.subject.format, ov.nsfw, &q)
+            {
+                overlay_used = true;
+                match by_id.get_mut(&ov.subject.id) {
+                    Some((existing, existing_meta)) => {
+                        // Overlay refreshes mutable live fields (images, broadcastWeekday, airDate, score).
+                        if ov.subject.images.is_some() {
+                            existing.images = ov.subject.images;
+                        }
+                        if ov.subject.air_date.is_some() {
+                            existing.air_date = ov.subject.air_date;
+                        }
+                        if ov.subject.total_episodes.is_some() {
+                            existing.total_episodes = ov.subject.total_episodes;
+                        }
+                        if ov.subject.score.is_some() {
+                            existing.score = ov.subject.score;
+                        }
+                        if existing.names.zh.is_none() && ov.subject.names.zh.is_some() {
+                            existing.names.zh = ov.subject.names.zh;
+                        }
+                        let mut merged_b = ov.broadcast;
+                        if let Some(prev_b) = &existing.broadcast {
+                            if merged_b.broadcast_time.is_none() {
+                                merged_b.broadcast_time = prev_b.broadcast_time.clone();
+                            }
+                            if merged_b.origin_country == "UNKNOWN"
+                                && prev_b.origin_country != "UNKNOWN"
+                            {
+                                merged_b.origin_country = prev_b.origin_country.clone();
+                            }
+                        }
+                        existing.broadcast = Some(merged_b);
+                        *existing_meta = match_meta;
+                    }
+                    None => {
+                        let mut subj = ov.subject;
+                        subj.broadcast = Some(ov.broadcast);
+                        by_id.insert(subj.id.clone(), (subj, match_meta));
+                    }
+                }
+            }
+        }
+
+        // Batch-merge registry external refs (TMDB / Mikanani MANUAL_PINNED) in 1 round-trip.
+        let all_ids: Vec<String> = by_id.keys().cloned().collect();
+        let mut reg_refs_map = self
+            .registry
+            .get_external_refs_batch(&all_ids)
+            .await
+            .unwrap_or_default();
+
+        let mut all_items: Vec<ScheduleItem> = by_id
+            .into_values()
+            .map(|(mut subject, match_meta)| {
+                if let Some(reg_refs) = reg_refs_map.remove(&subject.id) {
+                    subject.external_refs =
+                        Self::merge_external_refs(subject.external_refs, reg_refs);
+                }
+                ScheduleItem {
+                    subject,
+                    is_continuing: match_meta.is_continuing,
+                    matched_seasons: match_meta.matched_seasons,
+                }
+            })
+            .collect();
+
+        // Deterministic sort
+        match q.sort_by.as_str() {
+            "AIR_DATE_DESC" => all_items.sort_by(|a, b| {
+                b.subject
+                    .air_date
+                    .cmp(&a.subject.air_date)
+                    .then_with(|| a.subject.id.cmp(&b.subject.id))
+            }),
+            "SCORE_DESC" => all_items.sort_by(|a, b| {
+                b.subject
+                    .score
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.subject.score.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.subject.id.cmp(&b.subject.id))
+            }),
+            _ => all_items.sort_by(|a, b| {
+                a.subject
+                    .air_date
+                    .as_deref()
+                    .unwrap_or("9999-99-99")
+                    .cmp(b.subject.air_date.as_deref().unwrap_or("9999-99-99"))
+                    .then_with(|| a.subject.id.cmp(&b.subject.id))
+            }),
+        }
+
+        let total = all_items.len();
+        let items: Vec<ScheduleItem> = all_items.into_iter().skip(q.offset).take(q.limit).collect();
+
+        let by_weekday = if q.group_by == "WEEKDAY" {
+            let mut map: BTreeMap<String, Vec<ScheduleItem>> = BTreeMap::new();
+            for d in 1..=7 {
+                map.insert(d.to_string(), Vec::new());
+            }
+            map.insert("unknown".to_string(), Vec::new());
+            for item in &items {
+                let key = item
+                    .subject
+                    .broadcast
+                    .as_ref()
+                    .and_then(|b| b.broadcast_weekday)
+                    .filter(|d| (1..=7).contains(d))
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                map.entry(key).or_default().push(item.clone());
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        let by_season = if q.group_by == "SEASON" {
+            let mut map: BTreeMap<String, Vec<ScheduleItem>> = BTreeMap::new();
+            for item in &items {
+                let target_keys = if !item.matched_seasons.is_empty() {
+                    item.matched_seasons.clone()
+                } else {
+                    vec!["unknown".to_string()]
+                };
+                for k in target_keys {
+                    map.entry(k).or_default().push(item.clone());
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        let mut years_vec: Vec<i32> = q.years.into_iter().collect();
+        years_vec.sort();
+        let mut months_vec: Vec<String> = q.premiere_months.into_iter().collect();
+        months_vec.sort();
+        let mut formats_vec: Vec<String> = if q.formats.is_empty() {
+            vec!["ALL".to_string()]
+        } else {
+            q.formats.into_iter().collect()
+        };
+        formats_vec.sort();
+        let mut countries_vec: Vec<String> = if q.origin_countries.is_empty() {
+            vec!["ALL".to_string()]
+        } else {
+            q.origin_countries.into_iter().collect()
+        };
+        countries_vec.sort();
+        let mut wd_vec: Vec<u8> = q.weekdays.into_iter().collect();
+        wd_vec.sort();
+
+        let freshness = if overlay_used {
+            Freshness::CachedLive
+        } else {
+            Freshness::Snapshot
+        };
+
+        Ok((
+            self.meta(version, freshness, None, Vec::new()),
+            AnimeScheduleResponse {
+                season_cutoff_day: cutoff_day,
+                overlay_synced_at,
+                applied_filters: AppliedScheduleFilters {
+                    years: years_vec,
+                    seasons: q.seasons,
+                    premiere_months: months_vec,
+                    season_mode: q.season_mode,
+                    include_long_running: q.include_long_running,
+                    formats: formats_vec,
+                    origin_countries: countries_vec,
+                    weekdays: wd_vec,
+                    include_nsfw: q.include_nsfw,
+                },
+                total,
+                items,
+                by_weekday,
+                by_season,
+            },
+        ))
+    }
+
+    /// Sync current & upcoming season anime from Bangumi `/calendar` and `/v0/search/subjects`
+    /// into `registry.live_schedule_overlay` (typically 2-3 HTTP calls total, ~2s).
+    pub async fn sync_schedule_overlay(&self, force: bool) -> AksResult<ScheduleSyncResponse> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let cutoff = self.config.season_cutoff_day;
+        let cur_season = current_season(cutoff);
+        let nxt_season = next_season(&cur_season).unwrap_or_else(|| cur_season.clone());
+        let (window_start, window_end) = date_window_for_seasons(&cur_season, &nxt_season, cutoff);
+
+        if !force && self.config.schedule_sync_interval_seconds > 0 {
+            if let Ok(Some(last)) = self.registry.get_schedule_overlay_last_sync().await {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last) {
+                    let age = (now - dt.with_timezone(&Utc)).num_seconds();
+                    if age >= 0 && (age as u64) < self.config.schedule_sync_interval_seconds {
+                        return Ok(ScheduleSyncResponse {
+                            skipped: true,
+                            calendar_count: 0,
+                            search_window_count: 0,
+                            upserted: 0,
+                            window_start,
+                            window_end,
+                            synced_at: last,
+                        });
+                    }
+                }
+            }
+        }
+
+        let calendar_items = self.bgm.get_calendar().await;
+        let search_items = self
+            .bgm
+            .search_anime_by_air_date(&window_start, &window_end, 50, 0)
+            .await;
+
+        let calendar_count = calendar_items.len();
+        let search_window_count = search_items.len();
+        let expires_at = (now + Duration::days(14)).to_rfc3339();
+
+        let mut merged: HashMap<String, (Subject, Option<u8>, &'static str)> = HashMap::new();
+        for (subj, weekday) in calendar_items {
+            merged.insert(subj.id.clone(), (subj, weekday, "CALENDAR"));
+        }
+        for subj in search_items {
+            match merged.get_mut(&subj.id) {
+                Some((existing, _wd, _src)) => {
+                    if existing.air_date.is_none() {
+                        existing.air_date = subj.air_date;
+                    }
+                    if existing.total_episodes.is_none() {
+                        existing.total_episodes = subj.total_episodes;
+                    }
+                    if existing.images.is_none() {
+                        existing.images = subj.images;
+                    }
+                    if existing.score.is_none() {
+                        existing.score = subj.score;
+                    }
+                    if existing.names.zh.is_none() {
+                        existing.names.zh = subj.names.zh;
+                    }
+                    if existing.tags.is_empty() {
+                        existing.tags = subj.tags;
+                    }
+                    if existing.format == "OTHER" && subj.format != "OTHER" {
+                        existing.format = subj.format;
+                    }
+                }
+                None => {
+                    merged.insert(subj.id.clone(), (subj, None, "SEARCH_WINDOW"));
+                }
+            }
+        }
+
+        let entries: Vec<ScheduleOverlayEntry> = merged
+            .into_values()
+            .map(|(subj, weekday_hint, src)| {
+                let broadcast = compute_broadcast_info(
+                    &BroadcastComputeInput {
+                        name: &subj.names.original,
+                        name_cn: subj.names.zh.as_deref(),
+                        tags: &subj.tags,
+                        air_date: subj.air_date.as_deref(),
+                        max_episode_air_date: None,
+                        total_episodes: subj.total_episodes,
+                        broadcast_weekday_hint: weekday_hint,
+                        broadcast_time_hint: None,
+                        tv_station_hint: None,
+                        country_hint: None,
+                    },
+                    cutoff,
+                );
+                let summary = SubjectSummary {
+                    id: subj.id,
+                    work_id: None,
+                    media_type: subj.media_type,
+                    format: subj.format,
+                    names: subj.names,
+                    air_date: subj.air_date,
+                    total_episodes: subj.total_episodes,
+                    score: subj.score,
+                    images: subj.images,
+                    external_refs: subj.external_refs,
+                    broadcast: Some(broadcast.clone()),
+                };
+                ScheduleOverlayEntry {
+                    subject: summary,
+                    broadcast,
+                    nsfw: subj.nsfw,
+                    source: src.to_string(),
+                    synced_at: now_str.clone(),
+                    expires_at: expires_at.clone(),
+                }
+            })
+            .collect();
+
+        let upserted = self
+            .registry
+            .upsert_schedule_overlay_batch(&entries)
+            .await?;
+
+        Ok(ScheduleSyncResponse {
+            skipped: false,
+            calendar_count,
+            search_window_count,
+            upserted,
+            window_start,
+            window_end,
+            synced_at: now_str,
+        })
     }
 }
 

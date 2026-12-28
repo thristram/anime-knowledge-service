@@ -204,6 +204,134 @@ impl BangumiLiveClient {
             })
             .unwrap_or_default()
     }
+
+    /// Fetch the daily airing anime calendar from `GET /calendar` (single HTTP call).
+    pub async fn get_calendar(&self) -> Vec<(Subject, Option<u8>)> {
+        if !self.guard.acquire().await {
+            return Vec::new();
+        }
+        let url = format!("{}/calendar", self.api_base);
+        let resp = match self.http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::warn!("Bangumi /calendar returned {}", r.status());
+                self.guard.record_failure();
+                return Vec::new();
+            }
+            Err(err) => {
+                tracing::warn!("Bangumi /calendar error: {err}");
+                self.guard.record_failure();
+                return Vec::new();
+            }
+        };
+        let arr: Vec<Value> = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                self.guard.record_failure();
+                return Vec::new();
+            }
+        };
+        self.guard.record_success();
+
+        let mut out = Vec::new();
+        for day_obj in arr {
+            let weekday = day_obj
+                .get("weekday")
+                .and_then(|w| w.get("id"))
+                .and_then(|id| id.as_u64())
+                .filter(|&d| (1..=7).contains(&d))
+                .map(|d| d as u8);
+            if let Some(items) = day_obj.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
+                        continue;
+                    };
+                    if let Some(mut subj) = parse_calendar_item(item, id) {
+                        if subj.format == "OTHER" {
+                            subj.format = "TV".to_string();
+                        }
+                        out.push((subj, weekday));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Fetch anime subjects whose air_date falls within `[start_date, end_date]` (inclusive).
+    pub async fn search_anime_by_air_date(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<Subject> {
+        if !self.guard.acquire().await {
+            return Vec::new();
+        }
+        let url = format!("{}/v0/search/subjects", self.api_base);
+        let body = serde_json::json!({
+            "keyword": "",
+            "sort": "rank",
+            "filter": {
+                "type": [2],
+                "air_date": [format!(">={start_date}"), format!("<={end_date}")]
+            }
+        });
+        let resp = match self
+            .http
+            .post(&url)
+            .query(&[
+                ("limit", limit.clamp(1, 50).to_string()),
+                ("offset", offset.to_string()),
+            ])
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::warn!("Bangumi air_date search returned {}", r.status());
+                self.guard.record_failure();
+                return Vec::new();
+            }
+            Err(err) => {
+                tracing::warn!("Bangumi air_date search error: {err}");
+                self.guard.record_failure();
+                return Vec::new();
+            }
+        };
+        let data: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                self.guard.record_failure();
+                return Vec::new();
+            }
+        };
+        self.guard.record_success();
+        data.get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id")?.as_i64()?;
+                        parse_v0_subject(item, id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn parse_calendar_item(v: &Value, bgm_id: i64) -> Option<Subject> {
+    let mut subj = parse_v0_subject(v, bgm_id)?;
+    if subj.air_date.is_none() {
+        subj.air_date = v
+            .get("air_date")
+            .and_then(|x| x.as_str())
+            .and_then(normalize_bangumi_date);
+    }
+    Some(subj)
 }
 
 fn parse_images(val: Option<&Value>) -> Option<ImageSet> {
@@ -338,6 +466,7 @@ fn parse_v0_subject(v: &Value, bgm_id: i64) -> Option<Subject> {
         staff: None,
         characters: None,
         work: None,
+        broadcast: None,
     })
 }
 

@@ -21,6 +21,11 @@ services:
         value: r2
       - key: SNAPSHOT_POLL_SECONDS
         value: 3600
+      - key: AKS_SEASON_CUTOFF_DAY
+        value: "10"
+      # Optional background live schedule overlay sync (seconds; 0 disables, e.g. 21600 = 6h)
+      # - key: SCHEDULE_SYNC_INTERVAL_SECONDS
+      #   value: "21600"
       - key: R2_PREFIX
         value: aks
       - key: R2_REGION

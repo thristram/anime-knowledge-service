@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::models::{
-    ProposeWorksRequest, ResolveExternalRefInput, ResolveExternalRequest, SearchRequest,
+    AnimeScheduleRequest, ProposeWorksRequest, ResolveExternalRefInput, ResolveExternalRequest,
+    SearchRequest,
 };
 use crate::service::AksService;
 
@@ -150,6 +151,25 @@ pub fn list_tools() -> Value {
                 "name": "aks_get_status",
                 "description": "Return active AKS knowledge snapshot version, entity counts, and capabilities.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "aks_get_anime_schedule",
+                "description": "Query seasonal/yearly Japanese TV anime broadcast schedule with multi-cour/long-running tags and live overlay freshness.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "years": { "type": "array", "items": { "type": "integer" } },
+                        "seasons": { "type": "array", "items": { "type": "string" } },
+                        "premiereMonths": { "type": "array", "items": { "type": "string" } },
+                        "seasonMode": { "type": "string", "enum": ["AIRING", "DEBUT"] },
+                        "includeLongRunning": { "type": "boolean" },
+                        "formats": { "type": "array", "items": { "type": "string" } },
+                        "originCountries": { "type": "array", "items": { "type": "string" } },
+                        "weekdays": { "type": "array", "items": { "type": "integer" } },
+                        "groupBy": { "type": "string", "enum": ["NONE", "WEEKDAY", "SEASON"] },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    }
+                }
             }
         ]
     })
@@ -438,6 +458,19 @@ async fn call_tool(service: &Arc<AksService>, name: &str, args: Value) -> Result
         "aks_get_status" => {
             let status = service.status().await.map_err(|e| e.to_string())?;
             serde_json::to_value(status).map_err(|e| e.to_string())
+        }
+        "aks_get_anime_schedule" => {
+            let req: AnimeScheduleRequest =
+                serde_json::from_value(args).map_err(|e| format!("Invalid schedule args: {e}"))?;
+            let (meta, resp) = service
+                .get_anime_schedule(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "knowledgeVersion": meta.knowledge_version,
+                "freshness": meta.freshness,
+                "schedule": resp
+            }))
         }
         other => Err(format!("Unknown tool: {other}")),
     }
