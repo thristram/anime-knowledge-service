@@ -395,7 +395,6 @@ impl AksService {
         includes: &[String],
         refresh: &str,
     ) -> AksResult<(ResponseMeta, Subject)> {
-        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_id).await;
         let archive = self.snapshots.current().await;
         let version = archive.as_ref().map(|a| a.version.clone());
         let mut warnings = Vec::new();
@@ -404,13 +403,56 @@ impl AksService {
         let include_all = includes.iter().any(|s| s == "*");
         let want =
             |name: &str| include_all || includes.iter().any(|s| s.eq_ignore_ascii_case(name));
+        let want_eps = want("episodes");
 
-        let cached_live = self
-            .registry
-            .get_live_subject(&subject_id)
-            .await
-            .ok()
-            .flatten();
+        // Single parallel round-trip against RegistryStore (critical for remote Postgres).
+        let (redirect_res, live_subj_res, work_id_res, reg_refs_res, live_eps_res) = tokio::join!(
+            self.registry.resolve_redirect(raw_id),
+            self.registry.get_live_subject(raw_id),
+            self.registry.get_work_id_for_subject(raw_id),
+            self.registry.get_external_refs(raw_id),
+            async {
+                if want_eps {
+                    self.registry.get_live_episodes(raw_id).await
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+
+        let (subject_id, redirected_from) = match redirect_res {
+            Ok(Some(target)) if target != raw_id => (target, Some(raw_id.to_string())),
+            _ => (raw_id.to_string(), None),
+        };
+
+        let (cached_live, reg_work_id, reg_refs, cached_eps) = if redirected_from.is_some() {
+            let (ls, wid, refs, eps) = tokio::join!(
+                self.registry.get_live_subject(&subject_id),
+                self.registry.get_work_id_for_subject(&subject_id),
+                self.registry.get_external_refs(&subject_id),
+                async {
+                    if want_eps {
+                        self.registry.get_live_episodes(&subject_id).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+            );
+            (
+                ls.ok().flatten(),
+                wid.ok().flatten(),
+                refs.unwrap_or_default(),
+                eps.ok().flatten(),
+            )
+        } else {
+            (
+                live_subj_res.ok().flatten(),
+                work_id_res.ok().flatten(),
+                reg_refs_res.unwrap_or_default(),
+                live_eps_res.ok().flatten(),
+            )
+        };
+
         let archive_raw = match &archive {
             Some(arc) => arc.get_subject_by_aks_id(&subject_id)?,
             None => None,
@@ -450,12 +492,7 @@ impl AksService {
                 } else {
                     None
                 };
-                let work_id = match self
-                    .registry
-                    .get_work_id_for_subject(&raw.aks_id)
-                    .await
-                    .unwrap_or(None)
-                {
+                let work_id = match reg_work_id {
                     Some(wid) => Some(wid),
                     None => archive
                         .as_ref()
@@ -556,16 +593,39 @@ impl AksService {
         }
 
         // Merge external refs (registry MANUAL_PINNED wins over community & snapshot).
-        let reg_refs = self
-            .registry
-            .get_external_refs(&subject_id)
-            .await
-            .unwrap_or_default();
         subject.external_refs = Self::merge_external_refs(subject.external_refs, reg_refs);
 
-        if want("episodes") {
-            let (_, ep_resp) = self.get_subject_episodes(&subject_id, &[], refresh).await?;
-            subject.episodes = Some(ep_resp.episodes);
+        if want_eps {
+            let mut episodes = match &archive {
+                Some(arc) => arc.get_episodes_for_subject(&subject_id, &[])?,
+                None => Vec::new(),
+            };
+            if let Some(entry) = &cached_eps {
+                if (episodes.is_empty() || refresh.eq_ignore_ascii_case("auto"))
+                    && !entry.is_expired()
+                    && entry.value.len() >= episodes.len()
+                {
+                    episodes = entry.value.clone();
+                }
+            }
+            let need_live_eps = refresh.eq_ignore_ascii_case("live")
+                || (refresh.eq_ignore_ascii_case("auto") && episodes.is_empty());
+            if need_live_eps {
+                if let Some(bgm_id) = bgm_id_opt {
+                    if let Some(live_eps) = self.bgm.get_episodes(bgm_id).await {
+                        let _ = self
+                            .registry
+                            .put_live_episodes(
+                                &subject_id,
+                                &live_eps,
+                                self.config.providers.live_cache_ttl_secs,
+                            )
+                            .await;
+                        episodes = live_eps;
+                    }
+                }
+            }
+            subject.episodes = Some(episodes);
         }
         if let (Some(arc), Some(bgm_id)) = (&archive, bgm_id_opt) {
             if want("relations") {
@@ -856,22 +916,34 @@ impl AksService {
         types: &[String],
         refresh: &str,
     ) -> AksResult<(ResponseMeta, EpisodesResponse)> {
-        let (subject_id, redirected_from) = self.resolve_canonical_id(raw_subject_id).await;
         let archive = self.snapshots.current().await;
         let version = archive.as_ref().map(|a| a.version.clone());
         let mut freshness = Freshness::Snapshot;
+
+        let (redirect_res, live_eps_res) = tokio::join!(
+            self.registry.resolve_redirect(raw_subject_id),
+            self.registry.get_live_episodes(raw_subject_id),
+        );
+        let (subject_id, redirected_from) = match redirect_res {
+            Ok(Some(target)) if target != raw_subject_id => {
+                (target, Some(raw_subject_id.to_string()))
+            }
+            _ => (raw_subject_id.to_string(), None),
+        };
+        let cached_eps = if redirected_from.is_some() {
+            self.registry
+                .get_live_episodes(&subject_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            live_eps_res.ok().flatten()
+        };
 
         let mut episodes = match &archive {
             Some(arc) => arc.get_episodes_for_subject(&subject_id, types)?,
             None => Vec::new(),
         };
-
-        let cached_eps = self
-            .registry
-            .get_live_episodes(&subject_id)
-            .await
-            .ok()
-            .flatten();
         if let Some(entry) = &cached_eps {
             if (episodes.is_empty() || refresh.eq_ignore_ascii_case("auto"))
                 && !entry.is_expired()
@@ -957,9 +1029,21 @@ impl AksService {
     }
 
     pub async fn get_work(&self, work_id: &str) -> AksResult<(ResponseMeta, Work)> {
-        let (canonical, redirected_from) = self.resolve_canonical_id(work_id).await;
         let archive = self.snapshots.current().await;
-        let work = match self.registry.get_work(&canonical).await? {
+        let (redirect_res, work_res) = tokio::join!(
+            self.registry.resolve_redirect(work_id),
+            self.registry.get_work(work_id),
+        );
+        let (canonical, redirected_from) = match redirect_res {
+            Ok(Some(target)) if target != work_id => (target, Some(work_id.to_string())),
+            _ => (work_id.to_string(), None),
+        };
+        let reg_work = if redirected_from.is_some() {
+            self.registry.get_work(&canonical).await?
+        } else {
+            work_res?
+        };
+        let work = match reg_work {
             Some(w) => w,
             None => archive
                 .as_ref()
@@ -1923,13 +2007,9 @@ impl AksService {
             .unwrap_or(self.config.season_cutoff_day);
 
         let q = normalize_schedule_query(req, cutoff_day);
-        let (overlay_entries, overlay_synced_at) = self
-            .registry
-            .list_schedule_overlay()
-            .await
-            .unwrap_or_default();
 
-        // Merge archive snapshot matches with fresh live_schedule_overlay rows.
+        // Query local SQLite archive first (~5ms) so we can fetch live_schedule_overlay and
+        // external_refs in a single parallel round-trip against remote Postgres.
         let mut by_id: HashMap<String, (SubjectSummary, crate::schedule::ScheduleMatchMeta)> =
             HashMap::new();
         if let Some(arc) = &archive {
@@ -1937,8 +2017,16 @@ impl AksService {
                 by_id.insert(summary.id.clone(), (summary, match_meta));
             }
         }
+        let archive_ids: Vec<String> = by_id.keys().cloned().collect();
+        let (overlay_res, reg_refs_res) = tokio::join!(
+            self.registry.list_schedule_overlay(),
+            self.registry.get_external_refs_batch(&archive_ids),
+        );
+        let (overlay_entries, overlay_synced_at) = overlay_res.unwrap_or_default();
+        let mut reg_refs_map = reg_refs_res.unwrap_or_default();
 
         let mut overlay_used = false;
+        let mut overlay_only_ids: Vec<String> = Vec::new();
         for ov in overlay_entries {
             if let Some(match_meta) =
                 matches_schedule_query(&ov.broadcast, &ov.subject.format, ov.nsfw, &q)
@@ -1979,19 +2067,23 @@ impl AksService {
                     None => {
                         let mut subj = ov.subject;
                         subj.broadcast = Some(ov.broadcast);
+                        overlay_only_ids.push(subj.id.clone());
                         by_id.insert(subj.id.clone(), (subj, match_meta));
                     }
                 }
             }
         }
 
-        // Batch-merge registry external refs (TMDB / Mikanani MANUAL_PINNED) in 1 round-trip.
-        let all_ids: Vec<String> = by_id.keys().cloned().collect();
-        let mut reg_refs_map = self
-            .registry
-            .get_external_refs_batch(&all_ids)
-            .await
-            .unwrap_or_default();
+        // Only make an extra Postgres call for overlay-only subjects that weren't in the archive snapshot.
+        if !overlay_only_ids.is_empty() {
+            if let Ok(extra_refs) = self
+                .registry
+                .get_external_refs_batch(&overlay_only_ids)
+                .await
+            {
+                reg_refs_map.extend(extra_refs);
+            }
+        }
 
         let mut all_items: Vec<ScheduleItem> = by_id
             .into_values()
