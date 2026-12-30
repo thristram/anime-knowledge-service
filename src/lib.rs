@@ -10,5 +10,6 @@ pub mod mcp;
 pub mod models;
 pub mod providers;
 pub mod schedule;
+pub mod search;
 pub mod service;
 pub mod snapshot;

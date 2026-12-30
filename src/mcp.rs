@@ -274,6 +274,8 @@ async fn call_tool(service: &Arc<AksService>, name: &str, args: Value) -> Result
                     media_types,
                     fallback: fallback.to_string(),
                     limit,
+                    fast: false,
+                    expand_related_anime: false,
                 })
                 .await
                 .map_err(|e| e.to_string())?;

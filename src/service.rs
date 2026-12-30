@@ -208,6 +208,7 @@ impl AksService {
         }
         let limit = req.limit.clamp(1, 50);
         let archive = self.snapshots.current().await;
+        let tantivy_index = self.snapshots.search_index().await;
         let version = archive.as_ref().map(|a| a.version.clone());
         let mut results: Vec<SearchHit> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -215,7 +216,23 @@ impl AksService {
         let mut freshness = Freshness::Snapshot;
 
         if let Some(arc) = &archive {
-            let matches = arc.search(query, &req.entity_types, &req.media_types, limit)?;
+            let (matches, hit_source) = match &tantivy_index {
+                Some(idx) => match idx.search(query, &req.entity_types, &req.media_types, limit) {
+                    Ok(m) => (m, "tantivy"),
+                    Err(err) => {
+                        tracing::warn!("Tantivy search error, falling back to SQLite: {err}");
+                        (
+                            arc.search(query, &req.entity_types, &req.media_types, limit)?,
+                            "local",
+                        )
+                    }
+                },
+                None => (
+                    arc.search(query, &req.entity_types, &req.media_types, limit)?,
+                    "local",
+                ),
+            };
+
             let mut deduped = Vec::new();
             let mut subj_ids = Vec::new();
             let mut work_ids = Vec::new();
@@ -231,23 +248,37 @@ impl AksService {
                 deduped.push(m);
             }
 
-            // Single parallel round-trip against RegistryStore (critical for remote Postgres).
-            let (mut reg_refs_map, mut live_subj_map, work_id_map, work_map) = tokio::try_join!(
-                self.registry.get_external_refs_batch(&subj_ids),
-                self.registry.get_live_subjects_batch(&subj_ids),
-                self.registry.get_work_ids_for_subjects_batch(&subj_ids),
-                self.registry.get_works_batch(&work_ids),
-            )?;
+            // Fast mode skips remote RegistryStore (Neon Postgres) round-trips for sub-15ms client search.
+            let (mut reg_refs_map, mut live_subj_map, work_id_map, work_map) = if req.fast {
+                (
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+            } else {
+                tokio::try_join!(
+                    self.registry.get_external_refs_batch(&subj_ids),
+                    self.registry.get_live_subjects_batch(&subj_ids),
+                    self.registry.get_work_ids_for_subjects_batch(&subj_ids),
+                    self.registry.get_works_batch(&work_ids),
+                )?
+            };
+
+            let mut matched_people: Vec<(String, i64, f64)> = Vec::new();
+            let mut matched_chars: Vec<(String, i64, f64)> = Vec::new();
 
             for m in deduped {
                 match m.entity_type.as_str() {
                     "SUBJECT" => {
                         if let Some(mut summary) = arc.get_subject_summary_by_aks_id(&m.aks_id)? {
-                            let reg_refs = reg_refs_map.remove(&m.aks_id).unwrap_or_default();
-                            summary.external_refs =
-                                Self::merge_external_refs(summary.external_refs, reg_refs);
-                            if let Some(cached) = live_subj_map.remove(&m.aks_id) {
-                                summary.images = cached.value.images;
+                            if !req.fast {
+                                let reg_refs = reg_refs_map.remove(&m.aks_id).unwrap_or_default();
+                                summary.external_refs =
+                                    Self::merge_external_refs(summary.external_refs, reg_refs);
+                                if let Some(cached) = live_subj_map.remove(&m.aks_id) {
+                                    summary.images = cached.value.images;
+                                }
                             }
                             summary.work_id = work_id_map
                                 .get(&m.aks_id)
@@ -257,7 +288,8 @@ impl AksService {
                                 entity_type: "SUBJECT".to_string(),
                                 id: m.aks_id,
                                 score: m.score,
-                                source: "local".to_string(),
+                                source: hit_source.to_string(),
+                                match_reason: None,
                                 subject: Some(summary),
                                 person: None,
                                 character: None,
@@ -266,12 +298,15 @@ impl AksService {
                         }
                     }
                     "PERSON" => {
-                        if let Some((person, _, _)) = arc.get_person_by_aks_id(&m.aks_id)? {
+                        if let Some((person, _, bgm_id)) = arc.get_person_by_aks_id(&m.aks_id)? {
+                            let display_name = person.names.display_name().to_string();
+                            matched_people.push((display_name, bgm_id, m.score));
                             results.push(SearchHit {
                                 entity_type: "PERSON".to_string(),
                                 id: m.aks_id,
                                 score: m.score,
-                                source: "local".to_string(),
+                                source: hit_source.to_string(),
+                                match_reason: None,
                                 subject: None,
                                 person: Some(person),
                                 character: None,
@@ -280,12 +315,15 @@ impl AksService {
                         }
                     }
                     "CHARACTER" => {
-                        if let Some((ch, _, _)) = arc.get_character_by_aks_id(&m.aks_id)? {
+                        if let Some((ch, _, bgm_id)) = arc.get_character_by_aks_id(&m.aks_id)? {
+                            let display_name = ch.names.display_name().to_string();
+                            matched_chars.push((display_name, bgm_id, m.score));
                             results.push(SearchHit {
                                 entity_type: "CHARACTER".to_string(),
                                 id: m.aks_id,
                                 score: m.score,
-                                source: "local".to_string(),
+                                source: hit_source.to_string(),
+                                match_reason: None,
                                 subject: None,
                                 person: None,
                                 character: Some(ch),
@@ -308,7 +346,8 @@ impl AksService {
                                 entity_type: "WORK".to_string(),
                                 id: m.aks_id,
                                 score: m.score,
-                                source: "local".to_string(),
+                                source: hit_source.to_string(),
+                                match_reason: None,
                                 subject: None,
                                 person: None,
                                 character: None,
@@ -317,6 +356,124 @@ impl AksService {
                         }
                     }
                     _ => {}
+                }
+            }
+
+            // Single-hop local SQLite expansion for PERSON/CHARACTER hits into linked ANIME subjects (<3ms)
+            if req.expand_related_anime && (!matched_people.is_empty() || !matched_chars.is_empty()) {
+                let expand_media = if req.media_types.is_empty() {
+                    vec!["ANIME".to_string()]
+                } else {
+                    req.media_types.clone()
+                };
+                let max_expanded = 40usize;
+                let mut expanded_added = 0usize;
+
+                for (p_name, p_bgm_id, base_score) in matched_people.into_iter().take(3) {
+                    if expanded_added >= max_expanded {
+                        break;
+                    }
+                    if let Ok((voiced, _)) =
+                        arc.get_person_voiced_characters(p_bgm_id, &expand_media, 20, 0)
+                    {
+                        for vc in voiced {
+                            if expanded_added >= max_expanded {
+                                break;
+                            }
+                            if !seen.insert(vc.subject.id.clone()) {
+                                continue;
+                            }
+                            let c_name = vc.character.names.display_name();
+                            let reason = if c_name.is_empty() {
+                                format!("声优 · {p_name}")
+                            } else {
+                                format!("声优 · {p_name}（{c_name}）")
+                            };
+                            results.push(SearchHit {
+                                entity_type: "SUBJECT".to_string(),
+                                id: vc.subject.id.clone(),
+                                score: (base_score * 0.90).clamp(0.1, 0.95),
+                                source: format!("{hit_source}_expanded"),
+                                match_reason: Some(reason),
+                                subject: Some(vc.subject),
+                                person: None,
+                                character: None,
+                                work: None,
+                            });
+                            expanded_added += 1;
+                        }
+                    }
+                    if let Ok((credits, _)) =
+                        arc.get_person_credits(p_bgm_id, &expand_media, &[], 20, 0)
+                    {
+                        for cr in credits {
+                            if expanded_added >= max_expanded {
+                                break;
+                            }
+                            if !seen.insert(cr.subject.id.clone()) {
+                                continue;
+                            }
+                            let role = if !cr.role_label.is_empty() {
+                                cr.role_label.as_str()
+                            } else if !cr.role_code.is_empty() {
+                                cr.role_code.as_str()
+                            } else {
+                                "制作"
+                            };
+                            results.push(SearchHit {
+                                entity_type: "SUBJECT".to_string(),
+                                id: cr.subject.id.clone(),
+                                score: (base_score * 0.88).clamp(0.1, 0.94),
+                                source: format!("{hit_source}_expanded"),
+                                match_reason: Some(format!("{role} · {p_name}")),
+                                subject: Some(cr.subject),
+                                person: None,
+                                character: None,
+                                work: None,
+                            });
+                            expanded_added += 1;
+                        }
+                    }
+                }
+
+                for (c_name, c_bgm_id, base_score) in matched_chars.into_iter().take(4) {
+                    if expanded_added >= max_expanded {
+                        break;
+                    }
+                    if let Ok((apps, _)) =
+                        arc.get_character_appearances(c_bgm_id, &expand_media, 20, 0)
+                    {
+                        for app in apps {
+                            if expanded_added >= max_expanded {
+                                break;
+                            }
+                            if !seen.insert(app.subject.id.clone()) {
+                                continue;
+                            }
+                            let cv = app
+                                .voice_actors
+                                .first()
+                                .map(|v| v.names.display_name())
+                                .unwrap_or("");
+                            let reason = if cv.is_empty() {
+                                format!("角色 · {c_name}")
+                            } else {
+                                format!("角色 · {c_name}（CV: {cv}）")
+                            };
+                            results.push(SearchHit {
+                                entity_type: "SUBJECT".to_string(),
+                                id: app.subject.id.clone(),
+                                score: (base_score * 0.90).clamp(0.1, 0.95),
+                                source: format!("{hit_source}_expanded"),
+                                match_reason: Some(reason),
+                                subject: Some(app.subject),
+                                person: None,
+                                character: None,
+                                work: None,
+                            });
+                            expanded_added += 1;
+                        }
+                    }
                 }
             }
         } else {
@@ -343,16 +500,10 @@ impl AksService {
             if !live_items.is_empty() {
                 freshness = Freshness::LiveProxy;
             }
+            let mut to_cache = Vec::new();
             for subj in live_items {
                 if !seen.insert(subj.id.clone()) {
                     continue;
-                }
-                let _ = self
-                    .registry
-                    .put_live_subject(&subj, self.config.providers.live_cache_ttl_secs)
-                    .await;
-                for r in &subj.external_refs {
-                    let _ = self.registry.upsert_external_ref(&subj.id, r, false).await;
                 }
                 let summary = SubjectSummary {
                     id: subj.id.clone(),
@@ -367,11 +518,13 @@ impl AksService {
                     external_refs: subj.external_refs.clone(),
                     broadcast: subj.broadcast.clone(),
                 };
+                to_cache.push(subj);
                 results.push(SearchHit {
                     entity_type: "SUBJECT".to_string(),
-                    id: subj.id,
+                    id: summary.id.clone(),
                     score: 0.78,
                     source: "live_proxy".to_string(),
+                    match_reason: None,
                     subject: Some(summary),
                     person: None,
                     character: None,
@@ -380,6 +533,19 @@ impl AksService {
                 if results.len() >= limit {
                     break;
                 }
+            }
+            // Write live fallback cache asynchronously so remote Neon Postgres never blocks search responses
+            if !to_cache.is_empty() {
+                let registry = self.registry.clone();
+                let ttl = self.config.providers.live_cache_ttl_secs;
+                tokio::spawn(async move {
+                    for subj in to_cache {
+                        let _ = registry.put_live_subject(&subj, ttl).await;
+                        for r in &subj.external_refs {
+                            let _ = registry.upsert_external_ref(&subj.id, r, false).await;
+                        }
+                    }
+                });
             }
         }
 

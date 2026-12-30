@@ -19,6 +19,7 @@ dotenvy = "0.15"
 hex = "0.4"
 hmac = "0.12"
 jsonwebtoken = "9"
+pinyin = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -26,6 +27,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 subtle = "2.6"
+tantivy = "0.22"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }

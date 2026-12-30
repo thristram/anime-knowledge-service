@@ -464,6 +464,12 @@ pub struct SearchRequest {
     pub fallback: String,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    /// When true, skip remote RegistryStore enrichment for sub-15ms snapshot-only responses.
+    #[serde(default)]
+    pub fast: bool,
+    /// When true, expand top PERSON/CHARACTER hits into their linked ANIME subjects in a single hop.
+    #[serde(default)]
+    pub expand_related_anime: bool,
 }
 
 fn default_fallback_local() -> String {
@@ -481,6 +487,8 @@ pub struct SearchHit {
     pub id: String,
     pub score: f64,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<SubjectSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
