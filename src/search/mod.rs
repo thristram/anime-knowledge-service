@@ -15,7 +15,9 @@ use tantivy::{doc, DocAddress, Index, IndexReader, ReloadPolicy, Score, SegmentR
 use unicode_normalization::UnicodeNormalization;
 
 use crate::db::archive::RawSearchMatch;
-use crate::db::{fold_romaji_long_vowels, is_latin_text, normalize_search_text, romaji_name_query_variants};
+use crate::db::{
+    fold_romaji_long_vowels, is_latin_text, normalize_search_text, romaji_name_query_variants,
+};
 
 pub const TANTIVY_SCHEMA_VERSION: &str = "tantivy-v1";
 const READY_MARKER: &str = ".ready";
@@ -174,7 +176,10 @@ impl Tokenizer for LatinFoldTokenizer {
 
         for ch in normalized.chars() {
             if ch.is_ascii_alphanumeric()
-                || matches!(ch, 'ā' | 'ī' | 'ū' | 'ē' | 'ō' | 'â' | 'î' | 'û' | 'ê' | 'ô')
+                || matches!(
+                    ch,
+                    'ā' | 'ī' | 'ū' | 'ē' | 'ō' | 'â' | 'î' | 'û' | 'ê' | 'ô'
+                )
             {
                 cur.push(ch);
             } else {
@@ -248,7 +253,29 @@ pub fn extract_pinyin_variants(input: &str) -> (Vec<String>, Vec<String>) {
         c.is_whitespace()
             || matches!(
                 c,
-                '的' | '之' | '与' | '和' | '：' | ':' | '·' | '・' | '-' | '—' | '（' | '）' | '(' | ')' | '「' | '」' | '『' | '』' | '!' | '！' | '?' | '？' | '/' | '第'
+                '的' | '之'
+                    | '与'
+                    | '和'
+                    | '：'
+                    | ':'
+                    | '·'
+                    | '・'
+                    | '-'
+                    | '—'
+                    | '（'
+                    | '）'
+                    | '('
+                    | ')'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '!'
+                    | '！'
+                    | '?'
+                    | '？'
+                    | '/'
+                    | '第'
             )
     }) {
         let han_count = part.chars().filter(|&c| is_han_char(c)).count();
@@ -257,7 +284,10 @@ pub fn extract_pinyin_variants(input: &str) -> (Vec<String>, Vec<String>) {
         }
     }
 
-    (full_set.into_iter().collect(), init_set.into_iter().collect())
+    (
+        full_set.into_iter().collect(),
+        init_set.into_iter().collect(),
+    )
 }
 
 pub fn subject_popularity(rank: Option<i64>, score: Option<f64>, format: &str) -> f64 {
@@ -438,7 +468,8 @@ impl TantivySearchIndex {
                      WHERE s.media_type = 'ANIME'
                      GROUP BY sp.person_bgm_id",
                 )?;
-                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
                 for row in rows {
                     let (pid, cnt) = row?;
                     *person_pop.entry(pid).or_insert(0) += cnt;
@@ -470,7 +501,8 @@ impl TantivySearchIndex {
                      WHERE s.media_type = 'ANIME'
                      GROUP BY sc.character_bgm_id",
                 )?;
-                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
                 for row in rows {
                     let (cid, weight) = row?;
                     char_pop.insert(cid, weight);
@@ -497,8 +529,17 @@ impl TantivySearchIndex {
                     ))
                 })?;
                 for row in rows {
-                    let (aks_id, media_type, format, name, name_cn, name_en, aliases_json, rank, score) =
-                        row?;
+                    let (
+                        aks_id,
+                        media_type,
+                        format,
+                        name,
+                        name_cn,
+                        name_en,
+                        aliases_json,
+                        rank,
+                        score,
+                    ) = row?;
                     let aliases: Vec<String> =
                         serde_json::from_str(&aliases_json).unwrap_or_default();
                     let pop = subject_popularity(rank, score, &format);
@@ -528,8 +569,8 @@ impl TantivySearchIndex {
 
             // 3. Index PERSONS
             {
-                let mut stmt =
-                    conn.prepare("SELECT aks_id, bgm_id, name, name_cn, aliases_json FROM persons")?;
+                let mut stmt = conn
+                    .prepare("SELECT aks_id, bgm_id, name, name_cn, aliases_json FROM persons")?;
                 let rows = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -556,15 +597,7 @@ impl TantivySearchIndex {
                     }
                     all_names.extend(aliases);
 
-                    let d = build_entity_doc(
-                        &fields,
-                        &aks_id,
-                        "PERSON",
-                        "",
-                        pop,
-                        &all_names,
-                        true,
-                    );
+                    let d = build_entity_doc(&fields, &aks_id, "PERSON", "", pop, &all_names, true);
                     writer.add_document(d)?;
                     total_docs += 1;
                 }
@@ -572,8 +605,9 @@ impl TantivySearchIndex {
 
             // 4. Index CHARACTERS
             {
-                let mut stmt = conn
-                    .prepare("SELECT aks_id, bgm_id, name, name_cn, aliases_json FROM characters")?;
+                let mut stmt = conn.prepare(
+                    "SELECT aks_id, bgm_id, name, name_cn, aliases_json FROM characters",
+                )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -600,15 +634,8 @@ impl TantivySearchIndex {
                     }
                     all_names.extend(aliases);
 
-                    let d = build_entity_doc(
-                        &fields,
-                        &aks_id,
-                        "CHARACTER",
-                        "",
-                        pop,
-                        &all_names,
-                        true,
-                    );
+                    let d =
+                        build_entity_doc(&fields, &aks_id, "CHARACTER", "", pop, &all_names, true);
                     writer.add_document(d)?;
                     total_docs += 1;
                 }
@@ -970,10 +997,8 @@ impl TantivySearchIndex {
             return Ok(Vec::new());
         }
 
-        let mut root_clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
-            Occur::Must,
-            Box::new(BooleanQuery::new(text_clauses)),
-        )];
+        let mut root_clauses: Vec<(Occur, Box<dyn Query>)> =
+            vec![(Occur::Must, Box::new(BooleanQuery::new(text_clauses)))];
 
         // 4. Entity type + Media type filter directly inside Tantivy!
         // Note: media_types only applies to SUBJECT documents (PERSON/CHARACTER/WORK have media_type = "").
@@ -1000,7 +1025,10 @@ impl TantivySearchIndex {
                         (
                             Occur::Should,
                             Box::new(TermQuery::new(
-                                Term::from_field_text(self.fields.media_type, &mt.to_ascii_uppercase()),
+                                Term::from_field_text(
+                                    self.fields.media_type,
+                                    &mt.to_ascii_uppercase(),
+                                ),
                                 IndexRecordOption::Basic,
                             )) as Box<dyn Query>,
                         )
@@ -1037,24 +1065,21 @@ impl TantivySearchIndex {
         let searcher = self.reader.searcher();
         let fetch_k = (limit * 2).max(20);
 
-        let collector = TopDocs::with_limit(fetch_k).tweak_score(move |segment_reader: &SegmentReader| {
-            let pop_col = segment_reader.fast_fields().f64("popularity").ok();
-            move |doc_id: tantivy::DocId, original_score: Score| -> Score {
-                let pop = pop_col
-                    .as_ref()
-                    .and_then(|c| c.first(doc_id))
-                    .unwrap_or(0.15) as f32;
-                // Blend BM25 relevance with entity popularity so mainstream TV/Movie works & top studios/CVs rank first
-                original_score * (1.0 + 1.35 * pop)
-            }
-        });
+        let collector =
+            TopDocs::with_limit(fetch_k).tweak_score(move |segment_reader: &SegmentReader| {
+                let pop_col = segment_reader.fast_fields().f64("popularity").ok();
+                move |doc_id: tantivy::DocId, original_score: Score| -> Score {
+                    let pop = pop_col
+                        .as_ref()
+                        .and_then(|c| c.first(doc_id))
+                        .unwrap_or(0.15) as f32;
+                    // Blend BM25 relevance with entity popularity so mainstream TV/Movie works & top studios/CVs rank first
+                    original_score * (1.0 + 1.35 * pop)
+                }
+            });
 
         let top_docs: Vec<(Score, DocAddress)> = searcher.search(&final_query, &collector)?;
-        let max_score = top_docs
-            .first()
-            .map(|(s, _)| *s)
-            .unwrap_or(1.0)
-            .max(1e-6);
+        let max_score = top_docs.first().map(|(s, _)| *s).unwrap_or(1.0).max(1e-6);
 
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut out = Vec::with_capacity(limit);
@@ -1210,7 +1235,8 @@ mod tests {
             "INSERT INTO characters (aks_id, bgm_id, role_code, name, name_cn, aliases_json)
              VALUES ('aks_char_frieren', 88101, 1, 'フリーレン', '芙莉莲', '[\"Frieren\"]')",
             [],
-        ).unwrap();
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO subject_persons (subject_bgm_id, person_bgm_id, position_code) VALUES (321885, 7357, 1)",
             [],
@@ -1236,9 +1262,18 @@ mod tests {
             .search("锯人", &["SUBJECT".into()], &["ANIME".into()], 10)
             .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.aks_id.as_str()).collect();
-        assert!(ids.contains(&"aks_subj_csm_tv"), "expected CSM TV, got {ids:?}");
-        assert!(ids.contains(&"aks_subj_csm_reze"), "expected CSM Reze movie, got {ids:?}");
-        assert!(!ids.contains(&"aks_subj_csm_manga"), "BOOK must be filtered out");
+        assert!(
+            ids.contains(&"aks_subj_csm_tv"),
+            "expected CSM TV, got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"aks_subj_csm_reze"),
+            "expected CSM Reze movie, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"aks_subj_csm_manga"),
+            "BOOK must be filtered out"
+        );
 
         // 2. Traditional Chinese "電鋸人" bridges to Simplified "电锯人"
         let trad_hits = index
@@ -1255,7 +1290,10 @@ mod tests {
         let fll_py = index
             .search("fulilian", &["SUBJECT".into()], &["ANIME".into()], 10)
             .unwrap();
-        assert_eq!(fll_py.first().map(|h| h.aks_id.as_str()), Some("aks_subj_frieren"));
+        assert_eq!(
+            fll_py.first().map(|h| h.aks_id.as_str()),
+            Some("aks_subj_frieren")
+        );
 
         // 4. Pinyin initials ("djr", "ljr", "fll")
         let init_hits = index
@@ -1266,22 +1304,36 @@ mod tests {
         let fll_init = index
             .search("fll", &["SUBJECT".into()], &["ANIME".into()], 10)
             .unwrap();
-        assert_eq!(fll_init.first().map(|h| h.aks_id.as_str()), Some("aks_subj_frieren"));
+        assert_eq!(
+            fll_init.first().map(|h| h.aks_id.as_str()),
+            Some("aks_subj_frieren")
+        );
 
         // 5. Typo tolerance ("fulilin" -> "fulilian", "freiren" -> "frieren")
         let typo_py = index
             .search("fulilin", &["SUBJECT".into()], &["ANIME".into()], 10)
             .unwrap();
-        assert_eq!(typo_py.first().map(|h| h.aks_id.as_str()), Some("aks_subj_frieren"));
+        assert_eq!(
+            typo_py.first().map(|h| h.aks_id.as_str()),
+            Some("aks_subj_frieren")
+        );
 
         let typo_en = index
             .search("freiren", &["SUBJECT".into()], &["ANIME".into()], 10)
             .unwrap();
-        assert_eq!(typo_en.first().map(|h| h.aks_id.as_str()), Some("aks_subj_frieren"));
+        assert_eq!(
+            typo_en.first().map(|h| h.aks_id.as_str()),
+            Some("aks_subj_frieren")
+        );
 
         // 6. Person & Character matching alongside ANIME media_type filter
         let person_hits = index
-            .search("mappa", &["SUBJECT".into(), "PERSON".into()], &["ANIME".into()], 10)
+            .search(
+                "mappa",
+                &["SUBJECT".into(), "PERSON".into()],
+                &["ANIME".into()],
+                10,
+            )
             .unwrap();
         assert!(person_hits.iter().any(|h| h.aks_id == "aks_person_mappa"));
 

@@ -360,7 +360,8 @@ impl AksService {
             }
 
             // Single-hop local SQLite expansion for PERSON/CHARACTER hits into linked ANIME subjects (<3ms)
-            if req.expand_related_anime && (!matched_people.is_empty() || !matched_chars.is_empty()) {
+            if req.expand_related_anime && (!matched_people.is_empty() || !matched_chars.is_empty())
+            {
                 let expand_media = if req.media_types.is_empty() {
                     vec!["ANIME".to_string()]
                 } else {
