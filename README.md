@@ -111,3 +111,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0006](docs/adr/0006-postgres-registry-store.md) | Optional shared `PostgresRegistryStore` on Neon Postgres |
 | [ADR 0007](docs/adr/0007-three-tier-auth-and-generic-oidc.md) | 3-tier auth & generic OIDC across AKS, AHS, and DownloadHelper |
 | [ADR 0008](docs/adr/0008-anime-broadcast-schedule-and-live-overlay.md) | Anime broadcast schedule, Schema v3 metadata & live overlay |
+| [ADR 0009](docs/adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md) | Embedded Tantivy search (CJK 2-gram, Pinyin, typo tolerance), single-hop expansion & parallel Postgres queries |

@@ -18,9 +18,10 @@
 ### FR-3 — Dual SQLite Storage & Multi-Language Search
 - Store immutable archive data in `archive.db` (read-only, `PRAGMA query_only = ON`, `mmap_size`, `quick_check` smoke test before activation).
 - Store mutable state in `registry.db` (WAL mode) behind the async `RegistryStore` trait so Postgres can be swapped in without domain changes.
-- Support normalized search across original, Chinese, English titles, and aliases:
-  - Queries `< 3` characters use exact/prefix B-tree `name_lookup` index (ensuring short CJK queries work).
-  - Queries `≥ 3` characters combine `name_lookup` exact/prefix boosts with SQLite FTS5 `trigram` substring search.
+- Support normalized multi-language search across original, Chinese, English titles, aliases, and Romaji/Pinyin via an embedded **Tantivy** mmap index (`tantivy-v1`, persisted alongside `archive.db` with automatic SQLite `name_lookup` + FTS5 fallback):
+  - CJK 2-gram + 1-gram tokenization so 1–2 char CJK substring queries (e.g., `锯人`) match reliably.
+  - Chinese Pinyin full/sub-segment/initials (`dianju`, `djr`, `fll`), Traditional↔Simplified bridging (`電鋸人` ↔ `电锯人`), and Levenshtein typo tolerance (`fulilin`, `freiren`).
+  - Native `entityType` / `mediaType` filtering, popularity/rank-weighted BM25 scoring, optional `fast: true` (skipping remote `RegistryStore` round-trips), and `expandRelatedAnime: true` (single-hop local SQLite expansion of matched studios/voice actors/characters into anime with `matchReason`).
 
 ### FR-4 — Snapshot Distribution (Local + Cloudflare R2)
 - Build into a staging path, verify integrity and non-empty FTS5 index, then atomically replace `active.json` via rename and swap the in-memory `Arc<RwLock<Option<Arc<ArchiveDb>>>>`.

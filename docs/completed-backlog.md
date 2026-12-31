@@ -4,6 +4,17 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## Embedded Tantivy Search Engine, Single-Hop Expansion & Parallel Registry Queries *(Implemented & Verified Live on OCI)*
+
+> **Status**: Implemented in `src/search/mod.rs`, `src/snapshot/manager.rs`, `src/models.rs`, `src/service.rs`, `src/mcp.rs`, and `Cargo.toml`. Verified live on OCI (`1,081,804` indexed docs, `122.3 MiB` RAM, `16–26ms` search latency). See [ADR 0009](adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md).
+
+- Embedded Rust `tantivy` (`0.22`) + `pinyin` (`0.10`) directly into the single `aks` binary with automatic disk-cached build at `/data/snapshots/<version>/tantivy-v1` (zero R2 snapshot format changes).
+- Added CJK 2-gram + 1-gram tokenizer, Chinese Pinyin full/suffix/initials indexing, Traditional↔Simplified bridging, Levenshtein typo tolerance (`FuzzyTermQuery`), native `mediaType` filtering, and popularity-weighted BM25 ranking.
+- Added `fast: true` and `expandRelatedAnime: true` on `POST /v1/search` with localized `matchReason`, and moved `fallback=live` cache writes to background `tokio::spawn`.
+- Parallelized remote `RegistryStore` queries in `get_subject`, `get_work`, `get_subject_episodes`, and `get_anime_schedule` via `tokio::try_join!`.
+
+---
+
 ## Anime Broadcast Schedule, Schema v3 & Live Overlay *(Implemented & Verified)*
 
 > **Status**: Implemented in `src/schedule.rs`, `src/bangumi/infobox.rs`, `src/models.rs`, `src/config.rs`, `src/db/archive.rs` (Schema v3), `src/ingest/bangumi.rs`, `src/db/registry.rs`, `src/db/postgres_registry.rs`, `src/providers/bangumi.rs`, `src/service.rs`, `src/api.rs`, `src/mcp.rs`, and `src/main.rs`. See [ADR 0008](adr/0008-anime-broadcast-schedule-and-live-overlay.md).

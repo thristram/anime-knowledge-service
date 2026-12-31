@@ -14,6 +14,8 @@ src/
 ├── api.rs             # Axum router, Bearer auth middleware, OpenAPI, HTTP /mcp
 ├── mcp.rs             # Read-only JSON-RPC 2.0 MCP server (stdio + HTTP)
 ├── schedule.rs        # Season cutoff, multi-cour/long-running tags & origin country engine
+├── search/
+│   └── mod.rs         # Embedded Tantivy search index (CJK 2-gram, Pinyin, typo tolerance, popularity ranking)
 ├── bangumi/
 │   ├── codetables.rs  # Official bangumi/common numeric -> enum decoders (296 positions, UNKNOWN_<code> fallback)
 │   └── infobox.rs     # Wiki infobox parser (aliases, names, date, eps, website)
@@ -96,3 +98,9 @@ Filtered responses omit `REJECTED` entries from `externalRefs`.
 1. **Offline snapshot (`archive.db` Schema v3)**: Parses Bangumi infobox fields (`放送星期`, `放送时间`, `电视台`, `制片国家/地区`), combines with `episodes` `MAIN` max `air_date`, and classifies `originCountry`, `debutSeason` (using configurable `AKS_SEASON_CUTOFF_DAY`, default `10`), `airingSeasons`, `runType` (`SINGLE_COUR` / `MULTI_COUR` / `LONG_RUNNING`), `isOngoing`, and `scheduleTags`.
 2. **Background overlay sync (`live_schedule_overlay`)**: Calls `GET /calendar` + `POST /v0/search/subjects` (current + next season air-date window, 2 requests total) and batch-upserts via `UNNEST` (Postgres) or transaction (SQLite). Multi-node replicas skip duplicate syncs using `MAX(synced_at)`.
 3. **Zero-wait query merge**: `POST/GET /v1/anime/schedule` merges local `archive.db` + `live_schedule_overlay` + `external_refs` (`MANUAL_PINNED`) with zero live upstream HTTP calls during user requests, and zero TMDB dependency. See [ADR 0008](adr/0008-anime-broadcast-schedule-and-live-overlay.md).
+
+## Embedded Tantivy Search & Parallel Registry Queries
+
+1. **Disk-cached mmap index (`/data/snapshots/<version>/tantivy-v1/`)**: Automatically opened on startup in `< 10ms` if `.ready` matches `TANTIVY_SCHEMA_VERSION`, or built once in a background blocking thread (32 MB writer heap, ~122 MiB steady-state container RAM for 1.08M docs) and atomically swapped into `SnapshotManager`. Existing R2 snapshot format stays 100% unchanged; SQLite remains an automatic fallback during initial build.
+2. **Search capabilities**: CJK 2-gram + 1-gram tokenization (fixes 2-char queries like `锯人`), Chinese Pinyin full/sub-segment/initials + Traditional↔Simplified bridging, Levenshtein typo tolerance (`FuzzyTermQuery`), native `mediaType` filtering, popularity-blended BM25 scoring, and optional single-hop `fast` + `expandRelatedAnime` local SQLite expansion (`16–26ms` live on OCI).
+3. **Parallel Postgres RTTs**: Independent `RegistryStore` reads in `get_subject`, `get_work`, `get_subject_episodes`, and `get_anime_schedule` execute concurrently via `tokio::try_join!`, and `fallback=live` cache writes run asynchronously via `tokio::spawn`. See [ADR 0009](adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md).

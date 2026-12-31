@@ -67,7 +67,7 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 
 | Method & Path | Input | Output (`data`) |
 | --- | --- | --- |
-| `POST /v1/search` | `{ query, entityTypes?: ["SUBJECT"\|"PERSON"\|"CHARACTER"\|"WORK"], mediaTypes?: ["ANIME"\|"GAME"\|"BOOK"\|"MUSIC"\|"REAL"], fallback?: "local"\|"live", limit?: 1..50 }` | `{ results: [{ entityType, id, score, source, subject?, person?, character?, work? }] }` |
+| `POST /v1/search` | `{ query, entityTypes?: ["SUBJECT"\|"PERSON"\|"CHARACTER"\|"WORK"], mediaTypes?: ["ANIME"\|"GAME"\|"BOOK"\|"MUSIC"\|"REAL"], fallback?: "local"\|"live", limit?: 1..50, fast?: bool, expandRelatedAnime?: bool }` | `{ results: [{ entityType, id, score, source ("tantivy"\|"tantivy_expanded"\|"local"\|"live_proxy"), matchReason?, subject?, person?, character?, work? }] }` |
 | `GET /v1/works/{workId}` | Path `workId` | `Work` (checks `registry` manual override first, then precomputed `archive_works`) |
 | `PUT /v1/works/{workId}` | `{ names?, summary?, firstAirYear?, memberSubjectIds[], canonicalRootSubjectId?, status }` | `Work` (`MANUAL_PINNED` override saved in `registry`) |
 | `POST /v1/works/propose` | `{ subjectIds: string[] (<=20), maxDepth?: 1..2 }` | `{ proposals: [{ provisionalKey, members[], conflicts[], reviewRequired }] }` |
