@@ -113,3 +113,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0008](docs/adr/0008-anime-broadcast-schedule-and-live-overlay.md) | Anime broadcast schedule, Schema v3 metadata & live overlay |
 | [ADR 0009](docs/adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md) | Embedded Tantivy search (CJK 2-gram, Pinyin, typo tolerance), single-hop expansion & parallel Postgres queries |
 | [ADR 0010](docs/adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md) | Local SQLite registry mirror (`MirroredRegistryStore`) & single-hop `workMembers` detail hydration |
+| [ADR 0011](docs/adr/0011-sqlite-local-mirror-tradeoffs-and-scaling-playbook.md) | Local SQLite read-replica mirror trade-offs, bottlenecks & high-TPS scaling playbook |
