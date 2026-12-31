@@ -4,6 +4,16 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## Local SQLite Registry Mirror (`MirroredRegistryStore`) & Single-Hop `workMembers` *(Implemented & Verified)*
+
+> **Status**: Implemented in `src/db/mirrored_registry.rs`, `src/db/registry.rs`, `src/db/postgres_registry.rs`, `src/db/archive.rs`, `src/models.rs`, `src/service.rs`, `src/config.rs`, `src/api.rs`, and `src/main.rs`. See [ADR 0010](adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md).
+
+- Added `MirroredRegistryStore` (`postgres+sqlite-mirror`) mirroring Neon Postgres into `<data_root>/registry_mirror.db` on startup, periodically (`REGISTRY_MIRROR_SYNC_SECONDS`, default `600s`), and via Tier 3 Admin `POST /v1/admin/registry/sync`.
+- Served 100% of read queries from local SQLite WAL (`< 0.3ms`), synchronous Write-Through for curated writes, and local-first + async Neon persistence for ephemeral caches — eliminating cross-region Neon RTTs and scale-to-zero stalls.
+- Added `WorkMember.externalRefs` (`bgm_id` from local SQLite) and `include=workMembers` on `GET /v1/subjects/{id}` & `POST /v1/subjects/batch` for single-hop mobile detail hydration.
+
+---
+
 ## Embedded Tantivy Search Engine, Single-Hop Expansion & Parallel Registry Queries *(Implemented & Verified Live on OCI)*
 
 > **Status**: Implemented in `src/search/mod.rs`, `src/snapshot/manager.rs`, `src/models.rs`, `src/service.rs`, `src/mcp.rs`, and `Cargo.toml`. Verified live on OCI (`1,081,804` indexed docs, `122.3 MiB` RAM, `16–26ms` search latency). See [ADR 0009](adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md).

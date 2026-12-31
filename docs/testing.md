@@ -29,6 +29,7 @@ CI (`.github/workflows/ci-and-docker.yml`) runs formatting, strict Clippy, and a
 | `test_select_latest_bangumi_asset_*` / `test_extract_fribb_*` | `src/ingest/bangumi.rs` | Latest non-partial Bangumi dump selection and Fribb object/scalar TMDB parsing |
 | `test_season_cutoff_day_10_rules` / `test_multi_cour_and_long_running_classification` / `test_origin_country_and_hybrid_or_query` | `src/schedule.rs` | Configurable season cutoff (`10`), cross-season/long-running cour tagging, OR time filters & AND default filters |
 | `test_tantivy_cjk_2gram_pinyin_initials_typo_and_media_filter` | `src/search/mod.rs` | Embedded Tantivy index build/reload, 2-char CJK substring (`锯人`), Traditional↔Simplified (`電鋸人`), Pinyin full/prefix/initials (`dianju`, `djr`, `fll`), typo tolerance (`fulilin`, `freiren`), `ANIME` media filtering, and person/character matching |
+| `test_mirrored_registry_sync_and_write_through` | `src/db/mirrored_registry.rs` | Full primary→local SQLite mirror sync, local-only read serving, and synchronous Write-Through durability for curated `external_refs` |
 
 ### End-to-End Integration Tests (`tests/aks_integration.rs`)
 

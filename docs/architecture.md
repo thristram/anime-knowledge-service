@@ -20,9 +20,11 @@ src/
 │   ├── codetables.rs  # Official bangumi/common numeric -> enum decoders (296 positions, UNKNOWN_<code> fallback)
 │   └── infobox.rs     # Wiki infobox parser (aliases, names, date, eps, website)
 ├── db/
-│   ├── mod.rs         # Text normalization, Romaji variants, prefix upper bound & duration parser
-│   ├── archive.rs     # Read-only snapshot SQLite (FTS5 + name_lookup + bidirectional graph)
-│   └── registry.rs    # RegistryStore trait + SQLite WAL implementation
+│   ├── mod.rs               # Text normalization, Romaji variants, prefix upper bound & duration parser
+│   ├── archive.rs           # Read-only snapshot SQLite (FTS5 + name_lookup + bidirectional graph)
+│   ├── registry.rs          # RegistryStore trait + SQLite WAL implementation
+│   ├── postgres_registry.rs # Neon Postgres RegistryStore backend
+│   └── mirrored_registry.rs # Local SQLite read-replica + Write-Through Neon mirror (postgres+sqlite-mirror)
 ├── ingest/
 │   └── bangumi.rs     # JSONL -> archive.db builder + GitHub Release/Fribb downloader
 ├── snapshot/
@@ -99,8 +101,8 @@ Filtered responses omit `REJECTED` entries from `externalRefs`.
 2. **Background overlay sync (`live_schedule_overlay`)**: Calls `GET /calendar` + `POST /v0/search/subjects` (current + next season air-date window, 2 requests total) and batch-upserts via `UNNEST` (Postgres) or transaction (SQLite). Multi-node replicas skip duplicate syncs using `MAX(synced_at)`.
 3. **Zero-wait query merge**: `POST/GET /v1/anime/schedule` merges local `archive.db` + `live_schedule_overlay` + `external_refs` (`MANUAL_PINNED`) with zero live upstream HTTP calls during user requests, and zero TMDB dependency. See [ADR 0008](adr/0008-anime-broadcast-schedule-and-live-overlay.md).
 
-## Embedded Tantivy Search & Parallel Registry Queries
+## Embedded Tantivy Search & Local SQLite Registry Mirror
 
 1. **Disk-cached mmap index (`/data/snapshots/<version>/tantivy-v1/`)**: Automatically opened on startup in `< 10ms` if `.ready` matches `TANTIVY_SCHEMA_VERSION`, or built once in a background blocking thread (32 MB writer heap, ~122 MiB steady-state container RAM for 1.08M docs) and atomically swapped into `SnapshotManager`. Existing R2 snapshot format stays 100% unchanged; SQLite remains an automatic fallback during initial build.
 2. **Search capabilities**: CJK 2-gram + 1-gram tokenization (fixes 2-char queries like `锯人`), Chinese Pinyin full/sub-segment/initials + Traditional↔Simplified bridging, Levenshtein typo tolerance (`FuzzyTermQuery`), native `mediaType` filtering, popularity-blended BM25 scoring, and optional single-hop `fast` + `expandRelatedAnime` local SQLite expansion (`16–26ms` live on OCI).
-3. **Parallel Postgres RTTs**: Independent `RegistryStore` reads in `get_subject`, `get_work`, `get_subject_episodes`, and `get_anime_schedule` execute concurrently via `tokio::try_join!`, and `fallback=live` cache writes run asynchronously via `tokio::spawn`. See [ADR 0009](adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md).
+3. **Local SQLite Registry Mirror (`MirroredRegistryStore`, `postgres+sqlite-mirror`)**: When `REGISTRY_DB_URL` points to Neon Postgres and `REGISTRY_MIRROR_ENABLED=true` (default), AKS syncs the small Neon registry into `<data_root>/registry_mirror.db` on startup, periodically (`REGISTRY_MIRROR_SYNC_SECONDS=600`), and on demand (`POST /v1/admin/registry/sync`). All reads hit local SQLite WAL (`< 0.3ms`, zero Neon RTT or scale-to-zero wake-up stalls), curated writes are synchronous Write-Through (Neon + local), and ephemeral cache writes are local-first with async Neon persistence. See [ADR 0009](adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md) and [ADR 0010](adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md).

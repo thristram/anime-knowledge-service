@@ -687,6 +687,7 @@ impl AksService {
                     staff: None,
                     characters: None,
                     work: None,
+                    work_members: None,
                     broadcast,
                 };
                 if cached_live.is_some() {
@@ -805,17 +806,28 @@ impl AksService {
                 subject.characters = Some(arc.get_subject_characters(bgm_id, 50)?);
             }
         }
-        if want("work") {
+        let want_work = want("work");
+        let want_work_members = want("workMembers");
+        if want_work || want_work_members {
             if let Some(work_id) = &subject.work_id {
-                if let Ok(Some(w)) = self.registry.get_work(work_id).await {
-                    subject.work = Some(WorkSummary {
-                        id: w.id,
-                        names: w.names,
-                        first_air_year: w.first_air_year,
-                        images: w.images,
-                    });
-                } else if let Some(arc) = &archive {
-                    subject.work = arc.get_work_summary_by_aks_id(work_id).ok().flatten();
+                let resolved_work = match self.registry.get_work(work_id).await {
+                    Ok(Some(w)) => Some(w),
+                    _ => archive
+                        .as_ref()
+                        .and_then(|arc| arc.get_work_by_aks_id(work_id).ok().flatten()),
+                };
+                if let Some(w) = resolved_work {
+                    if want_work {
+                        subject.work = Some(WorkSummary {
+                            id: w.id,
+                            names: w.names,
+                            first_air_year: w.first_air_year,
+                            images: w.images,
+                        });
+                    }
+                    if want_work_members {
+                        subject.work_members = Some(w.members);
+                    }
                 }
             }
         }
@@ -918,6 +930,7 @@ impl AksService {
         let mut work_ids_needed = Vec::new();
         let mut seen_works = HashSet::new();
         let want_work = want("work");
+        let want_work_members = want("workMembers");
         let want_rels = want("relations");
         let want_staff = want("staff");
         let want_chars = want("characters");
@@ -993,6 +1006,7 @@ impl AksService {
                         staff: None,
                         characters: None,
                         work: None,
+                        work_members: None,
                         broadcast,
                     };
                     (s, Some(raw.bgm_id))
@@ -1038,7 +1052,7 @@ impl AksService {
                     subject.characters = Some(arc.get_subject_characters(bgm_id, 50)?);
                 }
             }
-            if want_work {
+            if want_work || want_work_members {
                 if let Some(wid) = &subject.work_id {
                     if seen_works.insert(wid.clone()) {
                         work_ids_needed.push(wid.clone());
@@ -1049,19 +1063,27 @@ impl AksService {
         }
 
         // 3. Batch-fetch any Work overrides in a single round-trip.
-        if want_work && !work_ids_needed.is_empty() {
+        if (want_work || want_work_members) && !work_ids_needed.is_empty() {
             let work_map = self.registry.get_works_batch(&work_ids_needed).await?;
             for subj in items.values_mut() {
                 if let Some(wid) = &subj.work_id {
-                    if let Some(w) = work_map.get(wid) {
-                        subj.work = Some(WorkSummary {
-                            id: w.id.clone(),
-                            names: w.names.clone(),
-                            first_air_year: w.first_air_year,
-                            images: w.images.clone(),
-                        });
-                    } else if let Some(arc) = &archive {
-                        subj.work = arc.get_work_summary_by_aks_id(wid).ok().flatten();
+                    let resolved = work_map.get(wid).cloned().or_else(|| {
+                        archive
+                            .as_ref()
+                            .and_then(|arc| arc.get_work_by_aks_id(wid).ok().flatten())
+                    });
+                    if let Some(w) = resolved {
+                        if want_work {
+                            subj.work = Some(WorkSummary {
+                                id: w.id,
+                                names: w.names,
+                                first_air_year: w.first_air_year,
+                                images: w.images,
+                            });
+                        }
+                        if want_work_members {
+                            subj.work_members = Some(w.members);
+                        }
                     }
                 }
             }
@@ -2077,6 +2099,18 @@ impl AksService {
                 names: raw.names,
                 air_date: raw.air_date,
                 relation_to_work: rel.to_string(),
+                external_refs: vec![ExternalRef {
+                    provider: "bangumi".to_string(),
+                    entity_type: "subject".to_string(),
+                    external_id: raw.bgm_id.to_string(),
+                    url: build_external_url("bangumi", "subject", &raw.bgm_id.to_string()),
+                    mapping_status: MappingStatus::AutoVerified,
+                    confidence: 1.0,
+                    season_number: None,
+                    episode_offset: None,
+                    meta: None,
+                    source: Some("ARCHIVE_SNAPSHOT".to_string()),
+                }],
             });
         }
 

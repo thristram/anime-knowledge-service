@@ -1506,7 +1506,7 @@ impl ArchiveDb {
         };
 
         let mut stmt = conn.prepare(
-            "SELECT s.aks_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
+            "SELECT s.aks_id, s.bgm_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
                     s.aliases_json, wm.air_date, wm.relation_to_work
              FROM archive_work_members wm
              JOIN subjects s ON s.aks_id = wm.subject_aks_id
@@ -1517,19 +1517,21 @@ impl ArchiveDb {
         )?;
         let members = stmt
             .query_map(params![id], |r| {
-                let m_aliases: String = r.get(6)?;
+                let bgm_id: i64 = r.get(1)?;
+                let m_aliases: String = r.get(7)?;
                 Ok(WorkMember {
                     subject_id: r.get(0)?,
-                    media_type: r.get(1)?,
-                    format: r.get(2)?,
+                    media_type: r.get(2)?,
+                    format: r.get(3)?,
                     names: LocalizedNames {
-                        original: r.get(3)?,
-                        zh: r.get(4)?,
-                        en: r.get(5)?,
+                        original: r.get(4)?,
+                        zh: r.get(5)?,
+                        en: r.get(6)?,
                         aliases: serde_json::from_str(&m_aliases).unwrap_or_default(),
                     },
-                    air_date: r.get(7)?,
-                    relation_to_work: r.get(8)?,
+                    air_date: r.get(8)?,
+                    relation_to_work: r.get(9)?,
+                    external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

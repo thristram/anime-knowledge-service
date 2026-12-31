@@ -14,6 +14,7 @@ use utoipa::OpenApi;
 
 use crate::auth::{require_tier, AuthPrincipal, AuthTier, AuthVerifier};
 use crate::config::SnapshotSourceMode;
+use crate::db::registry::MirrorSyncStats;
 use crate::error::AksResult;
 use crate::mcp::{handle_mcp_http, McpRequest};
 use crate::models::{
@@ -58,6 +59,7 @@ use crate::service::AksService;
         ingest_status,
         ingest_trigger,
         schedule_sync,
+        registry_sync,
     )
 )]
 pub struct ApiDoc;
@@ -107,6 +109,7 @@ pub fn build_router(service: Arc<AksService>) -> Router {
         .route("/admin/ingest/status", get(ingest_status))
         .route("/admin/ingest/trigger", post(ingest_trigger))
         .route("/admin/schedule/sync", post(schedule_sync))
+        .route("/admin/registry/sync", post(registry_sync))
         .layer(middleware::from_fn_with_state(
             (verifier.clone(), AuthTier::Admin),
             require_tier,
@@ -561,6 +564,18 @@ async fn ingest_trigger(
         status: "STARTED".to_string(),
         latest_version: current_ver,
     }))
+}
+
+#[utoipa::path(post, path = "/v1/admin/registry/sync", responses((status = 200, body = Option<MirrorSyncStats>)))]
+async fn registry_sync(
+    State(service): State<Arc<AksService>>,
+) -> AksResult<Json<serde_json::Value>> {
+    let stats = service.registry.sync_mirror().await?;
+    Ok(Json(serde_json::json!({
+        "backend": service.registry.backend_name(),
+        "synced": stats.is_some(),
+        "stats": stats,
+    })))
 }
 
 fn split_csv(val: Option<&str>) -> Vec<String> {

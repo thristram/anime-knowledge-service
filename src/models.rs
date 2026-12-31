@@ -247,6 +247,8 @@ pub struct WorkMember {
     pub names: LocalizedNames,
     pub air_date: Option<String>,
     pub relation_to_work: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<ExternalRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -331,6 +333,8 @@ pub struct Subject {
     pub characters: Option<Vec<SubjectCharacterEdge>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<WorkSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_members: Option<Vec<WorkMember>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broadcast: Option<BroadcastInfo>,
 }

@@ -41,14 +41,14 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 - **`ImageSet`**: `{ small?, medium?, large? }`
 - **`BroadcastInfo`**: `{ originCountry ("JP"|"CN"|"US"|"KR"|"OTHER"|"UNKNOWN"), airYear?, premiereMonth? ("YYYY-MM"), debutSeason? ("YYYY-01|04|07|10"), endDate?, endSeason?, airingSeasons[], airingSeasonsTruncated, courCount?, runType ("SINGLE_COUR"|"MULTI_COUR"|"LONG_RUNNING"|"UNKNOWN"), isOngoing, broadcastWeekday? (1..7), broadcastTime? ("HH:MM"), seasonCutoffDay, scheduleTags[] }`
 - **`SubjectSummary`**: `{ id, workId, mediaType, format, names, airDate, totalEpisodes, score, images, externalRefs[], broadcast? }`
-- **`Subject`**: `{ id, workId, mediaType, format, names, airDate, totalEpisodes, duration, score, rank, nsfw, summary, tags[], images, officialWebsite, externalRefs[], episodes?, relations?, staff?, characters?, work?, broadcast? }`
+- **`Subject`**: `{ id, workId, mediaType, format, names, airDate, totalEpisodes, duration, score, rank, nsfw, summary, tags[], images, officialWebsite, externalRefs[], episodes?, relations?, staff?, characters?, work?, workMembers?, broadcast? }`
 - **`ScheduleItem`**: `{ subject: SubjectSummary, isContinuing: bool, matchedSeasons: string[] }`
 - **`Episode`**: `{ id, subjectId, episodeType, sort, epNumber, names, airDate, durationSec, description, externalRefs[] }`
 - **`Person`**: `{ id, kind, names, careers[], summary, images, externalRefs[], credits?: Page<CreditEdge>, workCredits?: Page<PersonWorkCredit>, voicedCharacters?: Page<VoicedCharacterEdge>, capabilities: { personCharactersAvailable } }`
 - **`Character`**: `{ id, names, gender, summary, images, externalRefs[], primaryWork?, primaryWorkSource? ("COMPUTED" | "MANUAL_PINNED"), appearances?: Page<CharacterAppearanceEdge>, workAppearances?: Page<CharacterWorkAppearance> }`
 - **`CharacterWorkAppearance`**: `{ work: WorkSummary, highestRole, mediaTypes[], animeMemberCount, matchedSubjectIds[], voiceActors[], prominenceScore, isPrimaryWork, relatedWorks: [{ relationCode, workId }] }`
 - **`PersonWorkCredit`**: `{ work: WorkSummary, roleCodes[], roleLabels[], matchedSubjectIds[] }`
-- **`Work`**: `{ id, names, summary, firstAirYear, images, members[] }`
+- **`Work`**: `{ id, names, summary, firstAirYear, images, members: [{ subjectId, mediaType, format, names, airDate, relationToWork, externalRefs[] }] }`
 
 ## REST Endpoints
 
@@ -62,6 +62,7 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 | `GET /v1/admin/ingest/status` | Active version and last 25 ingest records. |
 | `POST /v1/admin/ingest/trigger` | Body: `{ target?: "all" \| "r2" \| "drop_folder", force?: bool }`. Spawns async ingest job and returns `{ jobId, status: "STARTED", latestVersion }`. |
 | `POST /v1/admin/schedule/sync` | Body: `{ force?: bool }`. Syncs current & next season anime from Bangumi `/calendar` + `/v0/search/subjects` into `live_schedule_overlay` (Tier 3 Admin). Returns `{ skipped, calendarCount, searchWindowCount, upserted, windowStart, windowEnd, syncedAt }`. |
+| `POST /v1/admin/registry/sync` | Tier 3 Admin. Triggers an immediate full Neon Postgres → local SQLite mirror sync (`MirroredRegistryStore`). Returns `{ backend, synced, stats: MirrorSyncStats? }`. |
 
 ### Search & Entities
 
@@ -71,7 +72,7 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 | `GET /v1/works/{workId}` | Path `workId` | `Work` (checks `registry` manual override first, then precomputed `archive_works`) |
 | `PUT /v1/works/{workId}` | `{ names?, summary?, firstAirYear?, memberSubjectIds[], canonicalRootSubjectId?, status }` | `Work` (`MANUAL_PINNED` override saved in `registry`) |
 | `POST /v1/works/propose` | `{ subjectIds: string[] (<=20), maxDepth?: 1..2 }` | `{ proposals: [{ provisionalKey, members[], conflicts[], reviewRequired }] }` |
-| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work` or `*`), `refresh?` (`auto`\|`live`\|`none`) | `Subject` (now populates `workId` and `work` from materialized Works) |
+| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work,workMembers` or `*`), `refresh?` (`auto`\|`live`\|`none`\|`snapshot`) | `Subject` (populates `workId`, `work`, and inline `workMembers` with `externalRefs` when requested) |
 | `POST /v1/subjects/batch` | `{ ids: string[] (<=200), include?: string[], refresh?: "auto"\|"live"\|"none" }` | `{ items: Record<aksId, Subject>, missing: string[], redirects: Record<oldId, newId> }` |
 | `GET /v1/subjects/{subjectId}/episodes` | Query `types?` (`MAIN,SP,OP,ED,PV,MAD,OTHER`), `refresh?` (`auto`\|`live`\|`none`) | `{ subjectId, total, episodes: Episode[] }` |
 | `GET /v1/episodes/{episodeId}` | Path `episodeId` | `Episode` |

@@ -171,6 +171,8 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub data_root: PathBuf,
     pub registry_db_url: Option<String>,
+    pub registry_mirror_enabled: bool,
+    pub registry_mirror_sync_seconds: u64,
     pub max_body_bytes: usize,
     pub snapshot_source: SnapshotSourceMode,
     pub snapshot_poll_seconds: u64,
@@ -190,6 +192,8 @@ impl AppConfig {
         let auth_token = auth.legacy_auth_token.clone();
         let data_root = PathBuf::from(env_or("AKS_DATA_ROOT", "./data"));
         let registry_db_url = env_non_empty("REGISTRY_DB_URL");
+        let registry_mirror_enabled = env_parse("REGISTRY_MIRROR_ENABLED", true);
+        let registry_mirror_sync_seconds = env_parse("REGISTRY_MIRROR_SYNC_SECONDS", 600u64);
         let max_body_bytes = env_parse("AKS_MAX_BODY_BYTES", 2 * 1024 * 1024usize);
         let snapshot_source = SnapshotSourceMode::from_str(&env_or("SNAPSHOT_SOURCE", "local"))?;
         let snapshot_poll_seconds = env_parse("SNAPSHOT_POLL_SECONDS", 0u64);
@@ -219,6 +223,8 @@ impl AppConfig {
             auth,
             data_root,
             registry_db_url,
+            registry_mirror_enabled,
+            registry_mirror_sync_seconds,
             max_body_bytes,
             snapshot_source,
             snapshot_poll_seconds,
@@ -270,6 +276,10 @@ impl AppConfig {
 
     pub fn registry_db_path(&self) -> PathBuf {
         self.data_root.join("registry.db")
+    }
+
+    pub fn registry_mirror_db_path(&self) -> PathBuf {
+        self.data_root.join("registry_mirror.db")
     }
 }
 

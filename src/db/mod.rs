@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod mirrored_registry;
 pub mod postgres_registry;
 pub mod registry;
 

@@ -466,6 +466,7 @@ fn parse_v0_subject(v: &Value, bgm_id: i64) -> Option<Subject> {
         staff: None,
         characters: None,
         work: None,
+        work_members: None,
         broadcast: None,
     })
 }

@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use anime_knowledge_service::api::build_router;
 use anime_knowledge_service::config::{AppConfig, SnapshotSourceMode};
 use anime_knowledge_service::db::registry::{
-    open_registry_store, ExportedExternalRef, RegistryExport,
+    open_registry_store, open_registry_store_with_mirror, ExportedExternalRef, RegistryExport,
 };
 use anime_knowledge_service::mcp::run_stdio_mcp;
 use anime_knowledge_service::models::BatchSubjectsResponse;
@@ -120,9 +120,13 @@ enum RegistryCommands {
 
 async fn bootstrap(config: AppConfig) -> Result<Arc<AksService>> {
     std::fs::create_dir_all(&config.data_root)?;
-    let registry = open_registry_store(
+    let mirror_path = config
+        .registry_mirror_enabled
+        .then(|| config.registry_mirror_db_path());
+    let registry = open_registry_store_with_mirror(
         config.registry_db_url.as_deref(),
         &config.registry_db_path(),
+        mirror_path.as_deref(),
     )
     .await?;
     let snapshots = Arc::new(SnapshotManager::new(config.clone(), registry.clone())?);
@@ -292,6 +296,24 @@ async fn main() -> Result<()> {
                         ticker.tick().await;
                         if let Err(err) = svc.sync_schedule_overlay(false).await {
                             tracing::warn!("Background schedule overlay sync failed: {err}");
+                        }
+                    }
+                });
+            }
+
+            if config.registry_mirror_enabled
+                && config.registry_mirror_sync_seconds > 0
+                && service.registry.backend_name() == "postgres+sqlite-mirror"
+            {
+                let reg = service.registry.clone();
+                let interval = Duration::from_secs(config.registry_mirror_sync_seconds);
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        if let Err(err) = reg.sync_mirror().await {
+                            tracing::warn!("Background registry mirror sync failed: {err}");
                         }
                     }
                 });

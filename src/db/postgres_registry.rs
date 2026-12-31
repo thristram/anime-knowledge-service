@@ -10,7 +10,8 @@ use sqlx::{PgPool, Row};
 
 use crate::db::registry::{
     CachedEntry, ExportedCharacterWorkPin, ExportedExternalRef, ExportedRedirect, ImportSummary,
-    RegistryExport, RegistryStore, ScheduleOverlayEntry,
+    LiveEpisodeMirrorRow, LiveSubjectMirrorRow, RegistryExport, RegistryMirrorSnapshot,
+    RegistryStore, ScheduleOverlayEntry,
 };
 use crate::models::{
     build_external_url, Episode, ExternalRef, ExternalRefMeta, IngestRecord, MappingStatus,
@@ -1002,6 +1003,65 @@ impl RegistryStore for PostgresRegistryStore {
                 .await?;
         Ok(val.flatten())
     }
+
+    async fn export_full_mirror(&self) -> Result<RegistryMirrorSnapshot> {
+        let now = Utc::now().to_rfc3339();
+        let (curated, overlay_res, ingest_history, live_subj_rows, live_ep_rows) = tokio::try_join!(
+            self.export_curated(),
+            self.list_schedule_overlay(),
+            self.list_ingest_history(50),
+            async {
+                let rows = sqlx::query(
+                    "SELECT aks_id, payload_json, has_images, fetched_at, expires_at
+                     FROM live_subjects
+                     WHERE expires_at > $1",
+                )
+                .bind(&now)
+                .fetch_all(&self.pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let has_images: i32 = r.get(2);
+                    out.push(LiveSubjectMirrorRow {
+                        aks_id: r.get(0),
+                        payload_json: r.get(1),
+                        has_images: i64::from(has_images),
+                        fetched_at: r.get(3),
+                        expires_at: r.get(4),
+                    });
+                }
+                Ok::<Vec<LiveSubjectMirrorRow>, anyhow::Error>(out)
+            },
+            async {
+                let rows = sqlx::query(
+                    "SELECT aks_subject_id, payload_json, fetched_at, expires_at
+                     FROM live_episodes
+                     WHERE expires_at > $1",
+                )
+                .bind(&now)
+                .fetch_all(&self.pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(LiveEpisodeMirrorRow {
+                        aks_subject_id: r.get(0),
+                        payload_json: r.get(1),
+                        fetched_at: r.get(2),
+                        expires_at: r.get(3),
+                    });
+                }
+                Ok::<Vec<LiveEpisodeMirrorRow>, anyhow::Error>(out)
+            },
+        )?;
+
+        Ok(RegistryMirrorSnapshot {
+            curated,
+            schedule_overlay: overlay_res.0,
+            live_subjects: live_subj_rows,
+            live_episodes: live_ep_rows,
+            ingest_history,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1092,6 +1152,7 @@ mod tests {
                 },
                 air_date: None,
                 relation_to_work: "ROOT".to_string(),
+                external_refs: vec![],
             }],
         };
         store.save_work(&work).await.unwrap();

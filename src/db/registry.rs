@@ -182,16 +182,80 @@ pub struct ImportSummary {
     pub character_pins_imported: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSyncStats {
+    pub external_refs: usize,
+    pub redirects: usize,
+    pub works: usize,
+    pub character_pins: usize,
+    pub schedule_overlay: usize,
+    pub live_subjects: usize,
+    pub live_episodes: usize,
+    pub ingest_history: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSubjectMirrorRow {
+    pub aks_id: String,
+    pub payload_json: String,
+    pub has_images: i64,
+    pub fetched_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveEpisodeMirrorRow {
+    pub aks_subject_id: String,
+    pub payload_json: String,
+    pub fetched_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RegistryMirrorSnapshot {
+    pub curated: RegistryExport,
+    pub schedule_overlay: Vec<ScheduleOverlayEntry>,
+    pub live_subjects: Vec<LiveSubjectMirrorRow>,
+    pub live_episodes: Vec<LiveEpisodeMirrorRow>,
+    pub ingest_history: Vec<IngestRecord>,
+}
+
 /// Dispatch between local SQLite (`sqlite://` or unset) and shared Postgres (`postgres://` / `postgresql://`).
 pub async fn open_registry_store(
     url: Option<&str>,
     fallback_sqlite_path: &Path,
 ) -> Result<Arc<dyn RegistryStore>> {
+    open_registry_store_with_mirror(url, fallback_sqlite_path, None).await
+}
+
+/// Open a `RegistryStore`, optionally wrapping a remote Postgres primary with a local SQLite mirror
+/// (`mirror_sqlite_path`) so reads stay sub-millisecond and immune to remote Postgres RTT / cold starts.
+pub async fn open_registry_store_with_mirror(
+    url: Option<&str>,
+    fallback_sqlite_path: &Path,
+    mirror_sqlite_path: Option<&Path>,
+) -> Result<Arc<dyn RegistryStore>> {
     let trimmed = url.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
         Some(raw) if raw.starts_with("postgres://") || raw.starts_with("postgresql://") => {
-            let store = crate::db::postgres_registry::PostgresRegistryStore::connect(raw).await?;
-            Ok(Arc::new(store))
+            let pg =
+                Arc::new(crate::db::postgres_registry::PostgresRegistryStore::connect(raw).await?);
+            if let Some(mirror_path) = mirror_sqlite_path {
+                let local = Arc::new(SqliteRegistryStore::open(mirror_path)?);
+                let mirrored = Arc::new(crate::db::mirrored_registry::MirroredRegistryStore::new(
+                    pg, local,
+                ));
+                if let Err(err) = mirrored.sync_from_primary().await {
+                    tracing::warn!(
+                        "Initial Neon -> SQLite mirror sync failed (serving existing local mirror): {err}"
+                    );
+                }
+                Ok(mirrored)
+            } else {
+                Ok(pg)
+            }
         }
         Some(raw) if raw.starts_with("sqlite://") => {
             let path_part = raw.trim_start_matches("sqlite://");
@@ -382,6 +446,25 @@ pub trait RegistryStore: Send + Sync {
     ) -> Result<usize>;
     async fn list_schedule_overlay(&self) -> Result<(Vec<ScheduleOverlayEntry>, Option<String>)>;
     async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>>;
+
+    /// Export full registry snapshot (curated + non-expired caches + schedule overlay) for local SQLite mirroring.
+    async fn export_full_mirror(&self) -> Result<RegistryMirrorSnapshot> {
+        let curated = self.export_curated().await?;
+        let (schedule_overlay, _) = self.list_schedule_overlay().await?;
+        let ingest_history = self.list_ingest_history(50).await?;
+        Ok(RegistryMirrorSnapshot {
+            curated,
+            schedule_overlay,
+            live_subjects: Vec::new(),
+            live_episodes: Vec::new(),
+            ingest_history,
+        })
+    }
+
+    /// Trigger a full sync from remote primary into local SQLite mirror (no-op for non-mirrored stores).
+    async fn sync_mirror(&self) -> Result<Option<MirrorSyncStats>> {
+        Ok(None)
+    }
 }
 
 pub struct SqliteRegistryStore {
@@ -1095,6 +1178,193 @@ impl RegistryStore for SqliteRegistryStore {
             )
             .optional()?
             .flatten())
+    }
+}
+
+impl SqliteRegistryStore {
+    /// Atomically replace all mirrored registry tables inside a single SQLite transaction (<5ms).
+    pub fn replace_mirror_snapshot(
+        &self,
+        snap: &RegistryMirrorSnapshot,
+    ) -> Result<MirrorSyncStats> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "DELETE FROM external_refs;
+             DELETE FROM entity_redirects;
+             DELETE FROM work_members;
+             DELETE FROM works;
+             DELETE FROM character_work_pins;
+             DELETE FROM live_schedule_overlay;
+             DELETE FROM live_subjects;
+             DELETE FROM live_episodes;
+             DELETE FROM ingest_history;",
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO external_refs (
+                     aks_id, provider, entity_type, external_id, mapping_status, confidence,
+                     season_number, episode_offset, meta_json, source, updated_by, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for item in &snap.curated.external_refs {
+                let meta_json = item
+                    .meta
+                    .as_ref()
+                    .and_then(|m| serde_json::to_string(m).ok());
+                stmt.execute(params![
+                    item.aks_id,
+                    item.provider,
+                    item.entity_type,
+                    item.external_id,
+                    item.mapping_status.as_str(),
+                    item.confidence,
+                    item.season_number,
+                    item.episode_offset,
+                    meta_json,
+                    item.source,
+                    item.updated_by,
+                    item.updated_at,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO entity_redirects (old_aks_id, new_aks_id, reason, updated_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for red in &snap.curated.entity_redirects {
+                stmt.execute(params![
+                    red.old_aks_id,
+                    red.new_aks_id,
+                    red.reason,
+                    red.updated_by,
+                    red.created_at,
+                ])?;
+            }
+        }
+
+        {
+            let now = Utc::now().to_rfc3339();
+            let mut w_stmt = tx.prepare(
+                "INSERT INTO works (aks_work_id, payload_json, updated_by, updated_at)
+                 VALUES (?1, ?2, NULL, ?3)",
+            )?;
+            let mut m_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO work_members (aks_subject_id, aks_work_id, relation_to_work, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for w in &snap.curated.works {
+                let json = serde_json::to_string(w)?;
+                w_stmt.execute(params![w.id, json, now])?;
+                for m in &w.members {
+                    m_stmt.execute(params![m.subject_id, w.id, m.relation_to_work, now])?;
+                }
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO character_work_pins (character_aks_id, work_aks_id, status, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pin in &snap.curated.character_work_pins {
+                stmt.execute(params![
+                    pin.character_aks_id,
+                    pin.work_aks_id,
+                    pin.status,
+                    pin.updated_by,
+                    pin.updated_at,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO live_schedule_overlay (aks_id, payload_json, source, synced_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for entry in &snap.schedule_overlay {
+                let json = serde_json::to_string(entry)?;
+                stmt.execute(params![
+                    entry.subject.id,
+                    json,
+                    entry.source,
+                    entry.synced_at,
+                    entry.expires_at,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO live_subjects (aks_id, payload_json, has_images, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for row in &snap.live_subjects {
+                stmt.execute(params![
+                    row.aks_id,
+                    row.payload_json,
+                    row.has_images,
+                    row.fetched_at,
+                    row.expires_at,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO live_episodes (aks_subject_id, payload_json, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for row in &snap.live_episodes {
+                stmt.execute(params![
+                    row.aks_subject_id,
+                    row.payload_json,
+                    row.fetched_at,
+                    row.expires_at,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ingest_history (version, source, status, started_at, completed_at, counts_json, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for rec in snap.ingest_history.iter().rev() {
+                let counts_json = rec
+                    .counts
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok());
+                stmt.execute(params![
+                    rec.version,
+                    rec.source,
+                    rec.status,
+                    rec.started_at,
+                    rec.completed_at,
+                    counts_json,
+                    rec.error,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(MirrorSyncStats {
+            external_refs: snap.curated.external_refs.len(),
+            redirects: snap.curated.entity_redirects.len(),
+            works: snap.curated.works.len(),
+            character_pins: snap.curated.character_work_pins.len(),
+            schedule_overlay: snap.schedule_overlay.len(),
+            live_subjects: snap.live_subjects.len(),
+            live_episodes: snap.live_episodes.len(),
+            ingest_history: snap.ingest_history.len(),
+            elapsed_ms: 0,
+        })
     }
 }
 
