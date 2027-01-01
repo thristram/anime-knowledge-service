@@ -948,6 +948,7 @@ impl ArchiveDb {
                     air_date: r.get(9)?,
                     total_episodes: r.get(10)?,
                     score: r.get(11)?,
+                    rank: None,
                     images: None,
                     external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
                     broadcast: None,
@@ -1174,6 +1175,7 @@ impl ArchiveDb {
                         air_date: r.get(9)?,
                         total_episodes: r.get(10)?,
                         score: r.get(11)?,
+                        rank: None,
                         images: None,
                         external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
                         broadcast: None,
@@ -1252,6 +1254,7 @@ impl ArchiveDb {
                         air_date: r.get(14)?,
                         total_episodes: r.get(15)?,
                         score: r.get(16)?,
+                        rank: None,
                         images: None,
                         external_refs: vec![bgm_ref("subject", s_bgm, "ARCHIVE_SNAPSHOT")],
                         broadcast: None,
@@ -1363,6 +1366,7 @@ impl ArchiveDb {
                             air_date: r.get(9)?,
                             total_episodes: r.get(10)?,
                             score: r.get(11)?,
+                            rank: None,
                             images: None,
                             external_refs: vec![bgm_ref("subject", s_bgm, "ARCHIVE_SNAPSHOT")],
                             broadcast: None,
@@ -1827,6 +1831,7 @@ impl ArchiveDb {
             air_date: raw.air_date.clone(),
             total_episodes: raw.total_episodes,
             score: raw.score,
+            rank: raw.rank,
             images: None,
             external_refs: self.external_refs_for_bgm(raw.bgm_id),
             broadcast,
@@ -1938,7 +1943,7 @@ impl ArchiveDb {
                         m.end_date, m.end_season, m.airing_seasons_json,
                         m.airing_seasons_truncated, m.cour_count, m.run_type, m.is_ongoing,
                         m.broadcast_weekday, m.broadcast_time, m.schedule_tags_json,
-                        wm.work_aks_id
+                        wm.work_aks_id, s.rank
                  FROM anime_schedule_meta m
                  JOIN subjects s ON s.aks_id = m.aks_id
                  LEFT JOIN archive_work_members wm ON wm.subject_aks_id = s.aks_id
@@ -1993,6 +1998,7 @@ impl ArchiveDb {
                     air_date,
                     total_episodes,
                     score: r.get(10)?,
+                    rank: r.get(27)?,
                     images: None,
                     external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
                     broadcast: Some(info.clone()),
@@ -2010,7 +2016,7 @@ impl ArchiveDb {
             let mut stmt = conn.prepare(
                 "SELECT s.aks_id, s.bgm_id, s.media_type, s.format, s.name, s.name_cn, s.name_en,
                         s.aliases_json, s.air_date, s.total_episodes, s.score, s.nsfw, s.tags_json,
-                        wm.work_aks_id
+                        wm.work_aks_id, s.rank
                  FROM subjects s
                  LEFT JOIN archive_work_members wm ON wm.subject_aks_id = s.aks_id
                  WHERE s.media_type = 'ANIME' AND s.air_date IS NOT NULL",
@@ -2057,6 +2063,7 @@ impl ArchiveDb {
                     air_date,
                     total_episodes,
                     score,
+                    rank: r.get(14)?,
                     images: None,
                     external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],
                     broadcast: Some(info.clone()),

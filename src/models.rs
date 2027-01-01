@@ -200,6 +200,8 @@ pub struct SubjectSummary {
     pub air_date: Option<String>,
     pub total_episodes: Option<i64>,
     pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
     pub images: Option<ImageSet>,
     #[serde(default)]
     pub external_refs: Vec<ExternalRef>,

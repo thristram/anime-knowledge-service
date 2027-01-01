@@ -343,6 +343,28 @@ pub fn is_serial_broadcast_format(format: &str) -> bool {
     matches!(format.trim().to_ascii_uppercase().as_str(), "TV" | "WEB")
 }
 
+/// Returns true for unscheduled year-only TBA announcements (either `"YYYY"` or legacy
+/// `"YYYY-01-01"` placeholders with 0 episodes and no broadcast time for `year >= today.year()`).
+/// Used to keep unscheduled TBA announcements from polluting seasonal cour schedules.
+pub fn is_legacy_year_only_tba(
+    air_date: Option<&str>,
+    total_episodes: Option<i64>,
+    broadcast_time: Option<&str>,
+    today: NaiveDate,
+) -> bool {
+    let Some(raw) = air_date.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if total_episodes.filter(|&n| n > 0).is_some() || broadcast_time.is_some() {
+        return false;
+    }
+    match parse_partial_date(raw) {
+        Some(PartialDate::Year(y)) => y >= today.year(),
+        Some(PartialDate::Full(d)) => d.month() == 1 && d.day() == 1 && d.year() >= today.year(),
+        _ => false,
+    }
+}
+
 /// Dynamically determine whether a subject is a currently active long-running ongoing series
 /// relative to `today` (never blindly trusting stale snapshot `anime_schedule_meta.is_ongoing`).
 /// See ADR 0012 for heuristic rationale and known edge cases (e.g. >90-day hiatuses).
@@ -1473,5 +1495,38 @@ mod tests {
         );
         assert!(!finished_long_b.is_ongoing);
         assert_eq!(finished_long_b.air_status.as_deref(), Some("FINISHED"));
+
+        // Legacy YYYY-01-01 TBA placeholder detection
+        assert!(is_legacy_year_only_tba(
+            Some("2027-01-01"),
+            None,
+            None,
+            today
+        ));
+        assert!(is_legacy_year_only_tba(Some("2027"), None, None, today));
+        assert!(!is_legacy_year_only_tba(
+            Some("2027-01-01"),
+            Some(12),
+            None,
+            today
+        ));
+        assert!(!is_legacy_year_only_tba(
+            Some("2027-01-01"),
+            None,
+            Some("23:30"),
+            today
+        ));
+        assert!(!is_legacy_year_only_tba(
+            Some("2027-01-07"),
+            None,
+            None,
+            today
+        ));
+        assert!(!is_legacy_year_only_tba(
+            Some("2026-01-01"),
+            None,
+            None,
+            today
+        ));
     }
 }

@@ -1211,6 +1211,7 @@ mod tests {
                 air_date: Some("2026-06-21".to_string()),
                 total_episodes: Some(12),
                 score: None,
+                rank: None,
                 images: None,
                 external_refs: vec![],
                 broadcast: None,

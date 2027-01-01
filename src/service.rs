@@ -28,8 +28,9 @@ use crate::providers::mal::JikanLiveClient;
 use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
 use crate::providers::tmdb::TmdbLiveClient;
 use crate::schedule::{
-    compute_broadcast_info, current_season, date_window_for_seasons, matches_schedule_query,
-    next_season, normalize_schedule_query, reconcile_broadcast_and_episodes, BroadcastComputeInput,
+    compute_broadcast_info, current_season, date_window_for_seasons, is_legacy_year_only_tba,
+    matches_schedule_query, next_season, normalize_schedule_query,
+    reconcile_broadcast_and_episodes, BroadcastComputeInput,
 };
 use crate::snapshot::manager::SnapshotManager;
 
@@ -515,6 +516,7 @@ impl AksService {
                     air_date: subj.air_date.clone(),
                     total_episodes: subj.total_episodes,
                     score: subj.score,
+                    rank: subj.rank,
                     images: subj.images.clone(),
                     external_refs: subj.external_refs.clone(),
                     broadcast: subj.broadcast.clone(),
@@ -2273,6 +2275,9 @@ impl AksService {
                         if ov.subject.score.is_some() {
                             existing.score = ov.subject.score;
                         }
+                        if ov.subject.rank.is_some() {
+                            existing.rank = ov.subject.rank;
+                        }
                         if existing.names.zh.is_none() && ov.subject.names.zh.is_some() {
                             existing.names.zh = ov.subject.names.zh;
                         }
@@ -2312,9 +2317,23 @@ impl AksService {
         }
 
         let today = Utc::now().date_naive();
+        let filter_tba_placeholders = !q.seasons.is_empty();
         let mut all_items: Vec<ScheduleItem> = by_id
             .into_values()
-            .map(|(mut subject, match_meta)| {
+            .filter_map(|(mut subject, match_meta)| {
+                if filter_tba_placeholders
+                    && is_legacy_year_only_tba(
+                        subject.air_date.as_deref(),
+                        subject.total_episodes,
+                        subject
+                            .broadcast
+                            .as_ref()
+                            .and_then(|b| b.broadcast_time.as_deref()),
+                        today,
+                    )
+                {
+                    return None;
+                }
                 if let Some(reg_refs) = reg_refs_map.remove(&subject.id) {
                     subject.external_refs =
                         Self::merge_external_refs(subject.external_refs, reg_refs);
@@ -2327,16 +2346,37 @@ impl AksService {
                     None,
                     today,
                 );
-                ScheduleItem {
+                Some(ScheduleItem {
                     subject,
                     is_continuing: match_meta.is_continuing,
                     matched_seasons: match_meta.matched_seasons,
-                }
+                })
             })
             .collect();
 
         // Deterministic sort
         match q.sort_by.as_str() {
+            "RANK_ASC" => all_items.sort_by(|a, b| {
+                a.subject
+                    .rank
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.subject.rank.unwrap_or(i64::MAX))
+                    .then_with(|| {
+                        b.subject
+                            .score
+                            .unwrap_or(0.0)
+                            .partial_cmp(&a.subject.score.unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| {
+                        a.subject
+                            .air_date
+                            .as_deref()
+                            .unwrap_or("9999-99-99")
+                            .cmp(b.subject.air_date.as_deref().unwrap_or("9999-99-99"))
+                    })
+                    .then_with(|| a.subject.id.cmp(&b.subject.id))
+            }),
             "AIR_DATE_DESC" => all_items.sort_by(|a, b| {
                 b.subject
                     .air_date
@@ -2553,6 +2593,7 @@ impl AksService {
                     air_date: subj.air_date,
                     total_episodes: subj.total_episodes,
                     score: subj.score,
+                    rank: subj.rank,
                     images: subj.images,
                     external_refs: subj.external_refs,
                     broadcast: Some(broadcast.clone()),
