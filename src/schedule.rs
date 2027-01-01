@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 
-use crate::models::{AnimeScheduleRequest, BroadcastInfo, TagCount};
+use crate::models::{AnimeScheduleRequest, BroadcastInfo, Episode, TagCount};
 
 pub const DEFAULT_SEASON_CUTOFF_DAY: u32 = 10;
 pub const END_SEASON_GRACE_DAYS: i64 = 21;
@@ -296,6 +296,288 @@ pub fn infer_origin_country(
     "UNKNOWN".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialDate {
+    Full(NaiveDate),
+    YearMonth(i32, u32),
+    Year(i32),
+}
+
+pub fn parse_partial_date(raw: &str) -> Option<PartialDate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(d) = parse_ymd(trimmed) {
+        return Some(PartialDate::Full(d));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    match parts.as_slice() {
+        [y, m] if y.len() == 4 => {
+            let yr: i32 = y.parse().ok()?;
+            let mo: u32 = m.parse().ok()?;
+            if (1..=12).contains(&mo) {
+                return Some(PartialDate::YearMonth(yr, mo));
+            }
+            None
+        }
+        [y] if y.len() == 4 => {
+            let yr: i32 = y.parse().ok()?;
+            Some(PartialDate::Year(yr))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_single_release_format(format: &str) -> bool {
+    matches!(
+        format.trim().to_ascii_uppercase().as_str(),
+        "MOVIE" | "OVA" | "MUSIC_VIDEO"
+    )
+}
+
+fn season_for_year_month(year: i32, month: u32) -> String {
+    let sm = match month {
+        1..=3 => 1,
+        4..=6 => 4,
+        7..=9 => 7,
+        _ => 10,
+    };
+    format!("{year:04}-{sm:02}")
+}
+
+/// Authoritative airing status (`UPCOMING` | `AIRING` | `FINISHED`) evaluated against `today`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_air_status(
+    air_date: Option<&str>,
+    end_date: Option<&str>,
+    is_ongoing: bool,
+    format: &str,
+    broadcast_time: Option<&str>,
+    total_episodes: Option<i64>,
+    main_episode_count: Option<i64>,
+    aired_episode_count: Option<i64>,
+    max_main_episode_date: Option<NaiveDate>,
+    today: NaiveDate,
+) -> &'static str {
+    let parsed_start = air_date.and_then(parse_partial_date);
+    let total_eps = total_episodes.filter(|&n| n > 0).unwrap_or(0);
+    let main_cnt = main_episode_count.filter(|&n| n > 0).unwrap_or(0);
+    let aired_cnt = aired_episode_count.unwrap_or(0);
+
+    // 1. Explicit future premiere date -> UPCOMING
+    match parsed_start {
+        Some(PartialDate::Full(sd)) => {
+            if sd > today {
+                return "UPCOMING";
+            }
+            // Legacy archive snapshots normalized year-only TBA dates to YYYY-01-01.
+            if sd.month() == 1
+                && sd.day() == 1
+                && sd.year() >= today.year()
+                && total_eps == 0
+                && aired_cnt == 0
+                && broadcast_time.is_none()
+                && max_main_episode_date.is_none()
+            {
+                return "UPCOMING";
+            }
+        }
+        Some(PartialDate::YearMonth(y, m)) => {
+            if (y, m) > (today.year(), today.month()) {
+                return "UPCOMING";
+            }
+        }
+        Some(PartialDate::Year(y)) => {
+            if y > today.year() || (y == today.year() && total_eps == 0 && aired_cnt == 0) {
+                return "UPCOMING";
+            }
+        }
+        None => {
+            if aired_cnt == 0 {
+                return "UPCOMING";
+            }
+        }
+    }
+
+    // 2. Single-release formats (MOVIE / OVA) that have reached their release date are FINISHED.
+    if is_single_release_format(format) {
+        if let Some(max_ep) = max_main_episode_date {
+            if max_ep > today {
+                return "AIRING";
+            }
+        }
+        return "FINISHED";
+    }
+
+    // 3. Genuine long-running ongoing series (e.g. One Piece, Conan) -> AIRING.
+    if is_ongoing {
+        return "AIRING";
+    }
+
+    // 4. If an explicit MAIN episode airs in the future (e.g. delayed finale), still AIRING.
+    if let Some(max_ep) = max_main_episode_date {
+        if max_ep > today {
+            return "AIRING";
+        }
+    }
+
+    // 5. Known end_date (from archive or episodes): strictly past end_date => FINISHED.
+    //    This prevents Bangumi SP-inflated total_episodes (e.g. 11 MAIN + 1 OVA = 12) from
+    //    falsely marking finished historical anime as AIRING.
+    let parsed_end = end_date.and_then(parse_ymd);
+    let effective_end = match (parsed_end, max_main_episode_date) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(ed) = effective_end {
+        if ed < today {
+            return "FINISHED";
+        }
+        // Ending today or in the future: FINISHED only if all expected episodes have already aired.
+        let target = if total_eps > 0 { total_eps } else { main_cnt };
+        if target > 0 && aired_cnt >= target {
+            return "FINISHED";
+        }
+        return "AIRING";
+    }
+
+    // 6. No end_date available: rely on episode completion or age heuristic.
+    let target = if main_cnt > 0 { main_cnt } else { total_eps };
+    if target > 0 && aired_cnt >= target {
+        return "FINISHED";
+    }
+    if let Some(PartialDate::Full(sd)) = parsed_start {
+        if (today - sd).num_days() > 180 {
+            return "FINISHED";
+        }
+    } else if let Some(PartialDate::YearMonth(y, m)) = parsed_start {
+        if (today.year() - y) * 12 + (today.month() as i32 - m as i32) > 6 {
+            return "FINISHED";
+        }
+    } else if let Some(PartialDate::Year(y)) = parsed_start {
+        if y < today.year() {
+            return "FINISHED";
+        }
+    }
+    "AIRING"
+}
+
+/// Compute authoritative `(main_episode_count, aired_episode_count)` and reconcile
+/// `broadcast.air_status` (and legacy MOVIE/OVA `is_ongoing`) at serve time.
+pub fn reconcile_broadcast_and_episodes(
+    broadcast: Option<&mut BroadcastInfo>,
+    format: &str,
+    air_date: Option<&str>,
+    total_episodes: Option<i64>,
+    episodes: Option<&[Episode]>,
+    today: NaiveDate,
+) -> (Option<i64>, Option<i64>) {
+    let mut main_eps: Vec<&Episode> = episodes
+        .map(|list| {
+            list.iter()
+                .filter(|e| e.episode_type.eq_ignore_ascii_case("MAIN"))
+                .collect()
+        })
+        .unwrap_or_default();
+    main_eps.sort_by(|a, b| {
+        let na = a.ep_number.map(|n| n as f64).unwrap_or(a.sort);
+        let nb = b.ep_number.map(|n| n as f64).unwrap_or(b.sort);
+        na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let main_count = if episodes.is_some() && !main_eps.is_empty() {
+        Some(main_eps.len() as i64)
+    } else {
+        None
+    };
+
+    let mut max_main_date: Option<NaiveDate> = None;
+    let mut last_explicitly_aired_idx: Option<usize> = None;
+    let mut explicit_aired_count: i64 = 0;
+
+    for (idx, ep) in main_eps.iter().enumerate() {
+        if let Some(d) = ep.air_date.as_deref().and_then(parse_ymd) {
+            max_main_date = Some(match max_main_date {
+                Some(prev) => prev.max(d),
+                None => d,
+            });
+            if d <= today {
+                last_explicitly_aired_idx = Some(idx);
+                explicit_aired_count += 1;
+            }
+        } else if let Some(PartialDate::YearMonth(y, m)) =
+            ep.air_date.as_deref().and_then(parse_partial_date)
+        {
+            if (y, m) <= (today.year(), today.month()) {
+                last_explicitly_aired_idx = Some(idx);
+                explicit_aired_count += 1;
+            }
+        }
+    }
+
+    // Reconcile MOVIE/OVA legacy is_ongoing=true rows immediately on read.
+    let (end_date_owned, is_ongoing, b_time_owned) = match broadcast.as_deref() {
+        Some(b) => {
+            let fixed_ongoing = if is_single_release_format(format) {
+                false
+            } else {
+                b.is_ongoing
+            };
+            (b.end_date.clone(), fixed_ongoing, b.broadcast_time.clone())
+        }
+        None => (None, false, None),
+    };
+
+    let status = compute_air_status(
+        air_date,
+        end_date_owned.as_deref(),
+        is_ongoing,
+        format,
+        b_time_owned.as_deref(),
+        total_episodes,
+        main_count,
+        if episodes.is_some() {
+            Some(explicit_aired_count)
+        } else {
+            None
+        },
+        max_main_date,
+        today,
+    );
+
+    let aired_count = if episodes.is_some() {
+        let season_finished = status == "FINISHED";
+        let mut cnt: i64 = 0;
+        for (idx, ep) in main_eps.iter().enumerate() {
+            let aired = match ep.air_date.as_deref().and_then(parse_partial_date) {
+                Some(PartialDate::Full(d)) => d <= today,
+                Some(PartialDate::YearMonth(y, m)) => (y, m) <= (today.year(), today.month()),
+                Some(PartialDate::Year(y)) => y <= today.year(),
+                None => season_finished || last_explicitly_aired_idx.is_some_and(|last| idx < last),
+            };
+            if aired {
+                cnt += 1;
+            }
+        }
+        Some(cnt)
+    } else {
+        None
+    };
+
+    if let Some(b) = broadcast {
+        if is_single_release_format(format) && b.is_ongoing {
+            b.is_ongoing = false;
+            b.schedule_tags.retain(|t| t != "ONGOING");
+        }
+        b.air_status = Some(status.to_string());
+    }
+
+    (main_count, aired_count)
+}
+
 pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32) -> BroadcastInfo {
     let cutoff = clamp_cutoff_day(cutoff_day);
     let origin_country = infer_origin_country(
@@ -307,10 +589,25 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
         input.broadcast_weekday_hint.is_some(),
     );
 
-    let start_date = input.air_date.and_then(parse_ymd);
-    let air_year = start_date.map(|d| d.year());
-    let premiere_month = start_date.map(|d| format!("{:04}-{:02}", d.year(), d.month()));
-    let debut_season = start_date.map(|d| season_for_date(d, cutoff));
+    let parsed_air = input.air_date.and_then(parse_partial_date);
+    let start_date = match parsed_air {
+        Some(PartialDate::Full(d)) => Some(d),
+        _ => None,
+    };
+    let (air_year, premiere_month, debut_season) = match parsed_air {
+        Some(PartialDate::Full(d)) => (
+            Some(d.year()),
+            Some(format!("{:04}-{:02}", d.year(), d.month())),
+            Some(season_for_date(d, cutoff)),
+        ),
+        Some(PartialDate::YearMonth(y, m)) => (
+            Some(y),
+            Some(format!("{y:04}-{m:02}")),
+            Some(season_for_year_month(y, m)),
+        ),
+        Some(PartialDate::Year(y)) => (Some(y), None, None),
+        None => (None, None, None),
+    };
 
     let broadcast_weekday = input
         .broadcast_weekday_hint
@@ -426,6 +723,19 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
         schedule_tags.push("ONGOING".to_string());
     }
 
+    let air_status = compute_air_status(
+        input.air_date,
+        end_date.as_deref(),
+        is_ongoing,
+        "TV",
+        input.broadcast_time_hint,
+        input.total_episodes,
+        None,
+        None,
+        max_ep_date,
+        today,
+    );
+
     BroadcastInfo {
         origin_country,
         air_year,
@@ -438,6 +748,7 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
         cour_count: cour_count_opt,
         run_type,
         is_ongoing,
+        air_status: Some(air_status.to_string()),
         broadcast_weekday,
         broadcast_time: input.broadcast_time_hint.map(String::from),
         season_cutoff_day: cutoff,
@@ -909,5 +1220,108 @@ mod tests {
         assert_eq!(early_summer.end_season.as_deref(), Some("2026-07"));
         assert_eq!(early_summer.airing_seasons, vec!["2026-07"]);
         assert_eq!(early_summer.run_type, "SINGLE_COUR");
+    }
+
+    #[test]
+    fn test_reconcile_finished_anime_with_sp_inflated_total_and_partial_dates() {
+        use crate::models::LocalizedNames;
+
+        let make_ep = |idx: i64, ep_type: &str, air: Option<&str>| Episode {
+            id: format!("aks_ep_{ep_type}_{idx}"),
+            subject_id: "aks_subj_test".to_string(),
+            episode_type: ep_type.to_string(),
+            sort: idx as f64,
+            ep_number: Some(idx),
+            names: LocalizedNames::default(),
+            air_date: air.map(String::from),
+            duration_sec: None,
+            description: None,
+            external_refs: Vec::new(),
+        };
+
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+
+        // Dropkick on My Devil: Bangumi total_episodes=12 (11 MAIN + 1 OVA SP), finished in 2018-09-24
+        let mut dropkick_b = BroadcastInfo {
+            end_date: Some("2018-09-24".to_string()),
+            is_ongoing: false,
+            ..Default::default()
+        };
+        let mut eps: Vec<Episode> = (1..=11)
+            .map(|i| make_ep(i, "MAIN", Some("2018-09-17")))
+            .collect();
+        eps.push(make_ep(12, "SP", Some("2018-10-01")));
+
+        let (main_cnt, aired_cnt) = reconcile_broadcast_and_episodes(
+            Some(&mut dropkick_b),
+            "TV",
+            Some("2018-07-09"),
+            Some(12),
+            Some(&eps),
+            today,
+        );
+        assert_eq!(dropkick_b.air_status.as_deref(), Some("FINISHED"));
+        assert_eq!(main_cnt, Some(11));
+        assert_eq!(aired_cnt, Some(11));
+
+        // Legacy MOVIE falsely flagged is_ongoing=true -> reconciled to FINISHED & is_ongoing=false
+        let mut movie_b = BroadcastInfo {
+            is_ongoing: true,
+            schedule_tags: vec!["ONGOING".to_string()],
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut movie_b),
+            "MOVIE",
+            Some("2020-10-16"),
+            None,
+            None,
+            today,
+        );
+        assert!(!movie_b.is_ongoing);
+        assert_eq!(movie_b.air_status.as_deref(), Some("FINISHED"));
+        assert!(!movie_b.schedule_tags.contains(&"ONGOING".to_string()));
+
+        // Partial date precision: year-only "2027" must not fabricate debut_season="2027-01"
+        let year_only = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "新作2027",
+                name_cn: None,
+                tags: &[],
+                air_date: Some("2027"),
+                max_episode_air_date: None,
+                total_episodes: None,
+                broadcast_weekday_hint: None,
+                broadcast_time_hint: None,
+                tv_station_hint: None,
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(year_only.air_year, Some(2027));
+        assert_eq!(year_only.premiere_month, None);
+        assert_eq!(year_only.debut_season, None);
+        assert_eq!(year_only.broadcast_weekday, None);
+
+        // Year-month "2027-04" preserves month and spring season without fake weekday
+        let ym = compute_broadcast_info(
+            &BroadcastComputeInput {
+                name: "新作2027春",
+                name_cn: None,
+                tags: &[],
+                air_date: Some("2027-04"),
+                max_episode_air_date: None,
+                total_episodes: None,
+                broadcast_weekday_hint: None,
+                broadcast_time_hint: None,
+                tv_station_hint: None,
+                country_hint: None,
+            },
+            10,
+        );
+        assert_eq!(ym.air_year, Some(2027));
+        assert_eq!(ym.premiere_month.as_deref(), Some("2027-04"));
+        assert_eq!(ym.debut_season.as_deref(), Some("2027-04"));
+        assert_eq!(ym.broadcast_weekday, None);
     }
 }

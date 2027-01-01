@@ -180,6 +180,8 @@ pub struct BroadcastInfo {
     pub cour_count: Option<i64>,
     pub run_type: String,
     pub is_ongoing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_status: Option<String>,
     pub broadcast_weekday: Option<u8>,
     pub broadcast_time: Option<String>,
     pub season_cutoff_day: u32,
@@ -312,6 +314,10 @@ pub struct Subject {
     pub names: LocalizedNames,
     pub air_date: Option<String>,
     pub total_episodes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_episode_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aired_episode_count: Option<i64>,
     pub duration: Option<String>,
     pub score: Option<f64>,
     pub rank: Option<i64>,

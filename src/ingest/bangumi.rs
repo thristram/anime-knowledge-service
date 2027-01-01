@@ -20,7 +20,10 @@ use crate::identity::{
     aks_subject_id_from_bgm, aks_work_id,
 };
 use crate::models::TagCount;
-use crate::schedule::{compute_broadcast_info, BroadcastComputeInput, DEFAULT_SEASON_CUTOFF_DAY};
+use crate::schedule::{
+    compute_broadcast_info, is_single_release_format, BroadcastComputeInput,
+    DEFAULT_SEASON_CUTOFF_DAY,
+};
 
 struct ScheduleInfoboxHint {
     weekday: Option<u8>,
@@ -1604,7 +1607,7 @@ fn materialize_anime_schedule_meta(
     {
         let tags: Vec<TagCount> = serde_json::from_str(&tags_json).unwrap_or_default();
         let hint = hints.get(&bgm_id);
-        let info = compute_broadcast_info(
+        let mut info = compute_broadcast_info(
             &BroadcastComputeInput {
                 name: &name,
                 name_cn: name_cn.as_deref(),
@@ -1619,6 +1622,10 @@ fn materialize_anime_schedule_meta(
             },
             season_cutoff_day,
         );
+        if is_single_release_format(&format) && info.is_ongoing {
+            info.is_ongoing = false;
+            info.schedule_tags.retain(|t| t != "ONGOING");
+        }
         insert.execute(params![
             aks_id,
             bgm_id,

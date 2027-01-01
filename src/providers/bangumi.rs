@@ -441,6 +441,8 @@ fn parse_v0_subject(v: &Value, bgm_id: i64) -> Option<Subject> {
         },
         air_date,
         total_episodes,
+        main_episode_count: None,
+        aired_episode_count: None,
         duration: None,
         score,
         rank,

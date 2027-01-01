@@ -20,8 +20,8 @@ use crate::models::{
     TagCount, VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
 };
 use crate::schedule::{
-    compute_broadcast_info, matches_schedule_query, BroadcastComputeInput, NormalizedScheduleQuery,
-    ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
+    compute_broadcast_info, matches_schedule_query, reconcile_broadcast_and_episodes,
+    BroadcastComputeInput, NormalizedScheduleQuery, ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
 };
 
 pub const ARCHIVE_SCHEMA_VERSION: &str = "3";
@@ -1784,7 +1784,7 @@ impl ArchiveDb {
     }
 
     pub fn raw_to_summary(&self, raw: &RawSubjectFull) -> SubjectSummary {
-        let broadcast = if raw.media_type == "ANIME" {
+        let mut broadcast = if raw.media_type == "ANIME" {
             self.get_subject_broadcast(&raw.aks_id)
                 .ok()
                 .flatten()
@@ -1808,6 +1808,16 @@ impl ArchiveDb {
         } else {
             None
         };
+        if let Some(ref mut b) = broadcast {
+            reconcile_broadcast_and_episodes(
+                Some(b),
+                &raw.format,
+                raw.air_date.as_deref(),
+                raw.total_episodes,
+                None,
+                chrono::Utc::now().date_naive(),
+            );
+        }
         SubjectSummary {
             id: raw.aks_id.clone(),
             work_id: None,
@@ -1851,6 +1861,7 @@ impl ArchiveDb {
                         cour_count: r.get(8)?,
                         run_type: r.get(9)?,
                         is_ongoing: r.get::<_, i64>(10)? != 0,
+                        air_status: None,
                         broadcast_weekday: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
                         broadcast_time: r.get(12)?,
                         season_cutoff_day: cutoff,
@@ -1895,6 +1906,7 @@ impl ArchiveDb {
                         cour_count: r.get(8)?,
                         run_type: r.get(9)?,
                         is_ongoing: r.get::<_, i64>(10)? != 0,
+                        air_status: None,
                         broadcast_weekday: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
                         broadcast_time: r.get(12)?,
                         season_cutoff_day: cutoff,
@@ -1939,7 +1951,7 @@ impl ArchiveDb {
                 let nsfw = r.get::<_, i64>(11)? != 0;
                 let airing_json: String = r.get(18)?;
                 let tags_json: String = r.get(25)?;
-                let info = BroadcastInfo {
+                let mut info = BroadcastInfo {
                     origin_country: r.get(12)?,
                     air_year: r.get(13)?,
                     premiere_month: r.get(14)?,
@@ -1951,11 +1963,22 @@ impl ArchiveDb {
                     cour_count: r.get(20)?,
                     run_type: r.get(21)?,
                     is_ongoing: r.get::<_, i64>(22)? != 0,
+                    air_status: None,
                     broadcast_weekday: r.get::<_, Option<i64>>(23)?.map(|v| v as u8),
                     broadcast_time: r.get(24)?,
                     season_cutoff_day: effective_cutoff,
                     schedule_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
                 };
+                let air_date: Option<String> = r.get(8)?;
+                let total_episodes: Option<i64> = r.get(9)?;
+                reconcile_broadcast_and_episodes(
+                    Some(&mut info),
+                    &format,
+                    air_date.as_deref(),
+                    total_episodes,
+                    None,
+                    chrono::Utc::now().date_naive(),
+                );
                 let summary = SubjectSummary {
                     id: r.get(0)?,
                     work_id: r.get(26)?,
@@ -1967,8 +1990,8 @@ impl ArchiveDb {
                         en: r.get(6)?,
                         aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
                     },
-                    air_date: r.get(8)?,
-                    total_episodes: r.get(9)?,
+                    air_date,
+                    total_episodes,
                     score: r.get(10)?,
                     images: None,
                     external_refs: vec![bgm_ref("subject", bgm_id, "ARCHIVE_SNAPSHOT")],

@@ -220,11 +220,11 @@ pub fn normalize_bangumi_date(raw: &str) -> Option<String> {
         [y, m] if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) => {
             let mm: u32 = m.parse().ok()?;
             if (1..=12).contains(&mm) {
-                return Some(format!("{y}-{mm:02}-01"));
+                return Some(format!("{y}-{mm:02}"));
             }
             None
         }
-        [y] if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) => Some(format!("{y}-01-01")),
+        [y] if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) => Some((*y).to_string()),
         _ => None,
     }
 }
@@ -358,6 +358,17 @@ mod tests {
             Some("25:05")
         );
         assert_eq!(parse_broadcast_time("朝:分"), None);
+        assert_eq!(
+            normalize_bangumi_date("2021年4月7日").as_deref(),
+            Some("2021-04-07")
+        );
+        assert_eq!(
+            normalize_bangumi_date("2021年4月").as_deref(),
+            Some("2021-04")
+        );
+        assert_eq!(normalize_bangumi_date("2021-4").as_deref(), Some("2021-04"));
+        assert_eq!(normalize_bangumi_date("2027年").as_deref(), Some("2027"));
+        assert_eq!(normalize_bangumi_date("2027").as_deref(), Some("2027"));
     }
 
     #[test]

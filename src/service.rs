@@ -29,7 +29,7 @@ use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
 use crate::providers::tmdb::TmdbLiveClient;
 use crate::schedule::{
     compute_broadcast_info, current_season, date_window_for_seasons, matches_schedule_query,
-    next_season, normalize_schedule_query, BroadcastComputeInput,
+    next_season, normalize_schedule_query, reconcile_broadcast_and_episodes, BroadcastComputeInput,
 };
 use crate::snapshot::manager::SnapshotManager;
 
@@ -673,6 +673,8 @@ impl AksService {
                     names: raw.names,
                     air_date: raw.air_date,
                     total_episodes: raw.total_episodes,
+                    main_episode_count: None,
+                    aired_episode_count: None,
                     duration: raw.duration,
                     score: raw.score,
                     rank: raw.rank,
@@ -795,6 +797,17 @@ impl AksService {
             }
             subject.episodes = Some(episodes);
         }
+        // Authoritatively compute main_episode_count, aired_episode_count, and broadcast.air_status.
+        let (main_ep_cnt, aired_ep_cnt) = reconcile_broadcast_and_episodes(
+            subject.broadcast.as_mut(),
+            &subject.format,
+            subject.air_date.as_deref(),
+            subject.total_episodes,
+            subject.episodes.as_deref(),
+            Utc::now().date_naive(),
+        );
+        subject.main_episode_count = main_ep_cnt;
+        subject.aired_episode_count = aired_ep_cnt;
         if let (Some(arc), Some(bgm_id)) = (&archive, bgm_id_opt) {
             if want("relations") {
                 subject.relations = Some(arc.get_subject_relations(bgm_id, 30)?);
@@ -992,6 +1005,8 @@ impl AksService {
                         names: raw.names,
                         air_date: raw.air_date,
                         total_episodes: raw.total_episodes,
+                        main_episode_count: None,
+                        aired_episode_count: None,
                         duration: raw.duration,
                         score: raw.score,
                         rank: raw.rank,
@@ -1041,6 +1056,16 @@ impl AksService {
                 }
                 subject.episodes = Some(eps);
             }
+            let (main_ep_cnt, aired_ep_cnt) = reconcile_broadcast_and_episodes(
+                subject.broadcast.as_mut(),
+                &subject.format,
+                subject.air_date.as_deref(),
+                subject.total_episodes,
+                subject.episodes.as_deref(),
+                Utc::now().date_naive(),
+            );
+            subject.main_episode_count = main_ep_cnt;
+            subject.aired_episode_count = aired_ep_cnt;
             if let (Some(arc), Some(bgm_id)) = (&archive, bgm_id_opt) {
                 if want_rels {
                     subject.relations = Some(arc.get_subject_relations(bgm_id, 30)?);
@@ -2286,6 +2311,7 @@ impl AksService {
             }
         }
 
+        let today = Utc::now().date_naive();
         let mut all_items: Vec<ScheduleItem> = by_id
             .into_values()
             .map(|(mut subject, match_meta)| {
@@ -2293,6 +2319,14 @@ impl AksService {
                     subject.external_refs =
                         Self::merge_external_refs(subject.external_refs, reg_refs);
                 }
+                reconcile_broadcast_and_episodes(
+                    subject.broadcast.as_mut(),
+                    &subject.format,
+                    subject.air_date.as_deref(),
+                    subject.total_episodes,
+                    None,
+                    today,
+                );
                 ScheduleItem {
                     subject,
                     is_continuing: match_meta.is_continuing,
