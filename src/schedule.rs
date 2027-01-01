@@ -8,6 +8,9 @@ pub const DEFAULT_SEASON_CUTOFF_DAY: u32 = 10;
 pub const END_SEASON_GRACE_DAYS: i64 = 21;
 pub const MAX_AIRING_SEASONS_BEFORE_TRUNCATE: usize = 8;
 pub const TRUNCATED_AIRING_SEASONS_KEEP: usize = 4;
+pub const ONGOING_LONG_RUNNER_GRACE_DAYS: i64 = 90;
+pub const ONGOING_FINITE_LONG_GRACE_DAYS: i64 = 30;
+pub const LONG_RUNNER_EST_DAYS_PER_EP: i64 = 8;
 
 #[derive(Debug, Clone)]
 pub struct BroadcastComputeInput<'a> {
@@ -336,6 +339,80 @@ pub fn is_single_release_format(format: &str) -> bool {
     )
 }
 
+pub fn is_serial_broadcast_format(format: &str) -> bool {
+    matches!(format.trim().to_ascii_uppercase().as_str(), "TV" | "WEB")
+}
+
+/// Dynamically determine whether a subject is a currently active long-running ongoing series
+/// relative to `today` (never blindly trusting stale snapshot `anime_schedule_meta.is_ongoing`).
+/// See ADR 0012 for heuristic rationale and known edge cases (e.g. >90-day hiatuses).
+pub fn compute_dynamic_is_ongoing(
+    format: &str,
+    air_date: Option<&str>,
+    end_date: Option<&str>,
+    total_episodes: Option<i64>,
+    main_episode_count: Option<i64>,
+    max_main_episode_date: Option<NaiveDate>,
+    today: NaiveDate,
+) -> bool {
+    // 1. Only TV / WEB serials can be ongoing long-runners (excludes MOVIE, OVA, OTHER, etc.).
+    if !is_serial_broadcast_format(format) {
+        return false;
+    }
+
+    // 2. Must have already premiered (not upcoming).
+    let parsed_start = air_date.and_then(parse_partial_date);
+    match parsed_start {
+        Some(PartialDate::Full(sd)) if sd > today => return false,
+        Some(PartialDate::YearMonth(y, m)) if (y, m) > (today.year(), today.month()) => {
+            return false
+        }
+        Some(PartialDate::Year(y)) if y >= today.year() => return false,
+        None if max_main_episode_date.is_none() => return false,
+        _ => {}
+    }
+
+    let parsed_end = end_date.and_then(parse_ymd);
+    let latest_signal = match (parsed_end, max_main_episode_date) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let known_eps = total_episodes
+        .filter(|&n| n > 0)
+        .or_else(|| main_episode_count.filter(|&n| n > 0));
+
+    // Normal 1..4 cour seasonal series (<60 eps) are never flagged `is_ongoing`;
+    // their daily UPCOMING/AIRING/FINISHED lifecycle is governed directly by `air_status`.
+    if let Some(eps) = known_eps {
+        if eps < 60 {
+            return false;
+        }
+        let grace = if eps >= 100 {
+            ONGOING_LONG_RUNNER_GRACE_DAYS
+        } else {
+            ONGOING_FINITE_LONG_GRACE_DAYS
+        };
+        if let Some(sig) = latest_signal {
+            return sig >= today - Duration::days(grace);
+        }
+        if let Some(PartialDate::Full(sd)) = parsed_start {
+            let est_end = sd + Duration::days((eps - 1) * LONG_RUNNER_EST_DAYS_PER_EP);
+            return est_end >= today - Duration::days(grace);
+        }
+        return false;
+    }
+
+    // Unbounded long-runner (total_episodes == None): require a recent or future episode signal
+    // so historical antiques with missing Bangumi metadata are never stuck as ongoing forever.
+    if let Some(sig) = latest_signal {
+        return sig >= today - Duration::days(ONGOING_LONG_RUNNER_GRACE_DAYS);
+    }
+    false
+}
+
 fn season_for_year_month(year: i32, month: u32) -> String {
     let sm = match month {
         1..=3 => 1,
@@ -518,23 +595,25 @@ pub fn reconcile_broadcast_and_episodes(
         }
     }
 
-    // Reconcile MOVIE/OVA legacy is_ongoing=true rows immediately on read.
-    let (end_date_owned, is_ongoing, b_time_owned) = match broadcast.as_deref() {
-        Some(b) => {
-            let fixed_ongoing = if is_single_release_format(format) {
-                false
-            } else {
-                b.is_ongoing
-            };
-            (b.end_date.clone(), fixed_ongoing, b.broadcast_time.clone())
-        }
-        None => (None, false, None),
+    // Recompute `is_ongoing` dynamically against `today` (zero static trust of snapshot flags).
+    let (end_date_owned, b_time_owned) = match broadcast.as_deref() {
+        Some(b) => (b.end_date.clone(), b.broadcast_time.clone()),
+        None => (None, None),
     };
+    let dynamic_ongoing = compute_dynamic_is_ongoing(
+        format,
+        air_date,
+        end_date_owned.as_deref(),
+        total_episodes,
+        main_count,
+        max_main_date,
+        today,
+    );
 
     let status = compute_air_status(
         air_date,
         end_date_owned.as_deref(),
-        is_ongoing,
+        dynamic_ongoing,
         format,
         b_time_owned.as_deref(),
         total_episodes,
@@ -568,8 +647,12 @@ pub fn reconcile_broadcast_and_episodes(
     };
 
     if let Some(b) = broadcast {
-        if is_single_release_format(format) && b.is_ongoing {
-            b.is_ongoing = false;
+        b.is_ongoing = dynamic_ongoing;
+        if dynamic_ongoing {
+            if !b.schedule_tags.iter().any(|t| t == "ONGOING") {
+                b.schedule_tags.push("ONGOING".to_string());
+            }
+        } else {
             b.schedule_tags.retain(|t| t != "ONGOING");
         }
         b.air_status = Some(status.to_string());
@@ -618,16 +701,6 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
     let max_ep_date = input.max_episode_air_date.and_then(parse_ymd);
     let today = Utc::now().date_naive();
 
-    let is_unbounded_long_running = match total_eps {
-        Some(eps) if eps >= 60 => true,
-        None => {
-            // If air_date is > 18 months ago and there's no total episode count or end date in sight,
-            // treat as likely ongoing long-running if there is no explicit recent finale date.
-            matches!((start_date, max_ep_date), (Some(sd), None) if (today - sd).num_days() > 540)
-        }
-        _ => false,
-    };
-
     let estimated_end_date: Option<NaiveDate> = if let Some(ed) = max_ep_date {
         match (start_date, total_eps) {
             (Some(sd), Some(eps)) if eps < 60 && ed < sd + Duration::days((eps - 1) * 7) => {
@@ -638,7 +711,12 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
         }
     } else if let (Some(sd), Some(eps)) = (start_date, total_eps) {
         if eps >= 1 {
-            Some(sd + Duration::days((eps - 1) * 7))
+            let step = if eps >= 60 {
+                LONG_RUNNER_EST_DAYS_PER_EP
+            } else {
+                7
+            };
+            Some(sd + Duration::days((eps - 1) * step))
         } else {
             None
         }
@@ -646,16 +724,21 @@ pub fn compute_broadcast_info(input: &BroadcastComputeInput<'_>, cutoff_day: u32
         None
     };
 
-    // Ongoing long-running if unbounded without a finalized episode date in the past.
-    let is_ongoing = match (is_unbounded_long_running, total_eps, estimated_end_date) {
-        (true, None, _) => true,
-        (true, Some(eps), Some(ed)) if eps >= 60 && ed >= today - Duration::days(30) => true,
-        (false, None, None) if start_date.is_some() => false,
-        _ => false,
-    };
+    let estimated_end_str = estimated_end_date.map(|ed| ed.format("%Y-%m-%d").to_string());
+    let is_ongoing = compute_dynamic_is_ongoing(
+        "TV",
+        input.air_date,
+        estimated_end_str.as_deref(),
+        total_eps,
+        None,
+        max_ep_date,
+        today,
+    );
 
+    // Keep `end_date` populated (latest known episode or estimate) even when `is_ongoing` is true
+    // so downstream serve-time dynamic evaluation always has the freshest date signal.
     let (end_date, end_season) = if is_ongoing {
-        (None, None)
+        (estimated_end_str, None)
     } else if let Some(ed) = estimated_end_date {
         let mut es = end_season_for_date(ed);
         if let Some(debut) = &debut_season {
@@ -1069,14 +1152,14 @@ mod tests {
         );
         assert!(matches_schedule_query(&two_cour, "TV", false, &q_oct_debut).is_none());
 
-        // Ongoing long-running series
+        // Ongoing long-running series (with real Bangumi future/recent episode air_date signal)
         let conan = compute_broadcast_info(
             &BroadcastComputeInput {
                 name: "名探偵コナン",
                 name_cn: Some("名侦探柯南"),
                 tags: &[],
                 air_date: Some("1996-01-08"),
-                max_episode_air_date: None,
+                max_episode_air_date: Some("2099-01-01"),
                 total_episodes: None,
                 broadcast_weekday_hint: Some(6),
                 broadcast_time_hint: Some("18:00"),
@@ -1323,5 +1406,72 @@ mod tests {
         assert_eq!(ym.premiere_month.as_deref(), Some("2027-04"));
         assert_eq!(ym.debut_season.as_deref(), Some("2027-04"));
         assert_eq!(ym.broadcast_weekday, None);
+
+        // Dynamic is_ongoing: OTHER format & missing-episode antiques never stuck as ongoing
+        let mut other_b = BroadcastInfo {
+            is_ongoing: true,
+            schedule_tags: vec!["ONGOING".to_string()],
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut other_b),
+            "OTHER",
+            Some("2015-01-01"),
+            None,
+            None,
+            today,
+        );
+        assert!(!other_b.is_ongoing);
+        assert_eq!(other_b.air_status.as_deref(), Some("FINISHED"));
+
+        let mut antique_b = BroadcastInfo {
+            is_ongoing: true,
+            schedule_tags: vec!["ONGOING".to_string()],
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut antique_b),
+            "TV",
+            Some("1993-09-18"),
+            None,
+            None,
+            today,
+        );
+        assert!(!antique_b.is_ongoing);
+        assert_eq!(antique_b.air_status.as_deref(), Some("FINISHED"));
+
+        // Dynamic is_ongoing: active long-runner (e.g. Doraemon with recent ep 48d ago) -> ongoing & AIRING
+        let mut doraemon_b = BroadcastInfo {
+            end_date: Some("2026-11-14".to_string()),
+            is_ongoing: false,
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut doraemon_b),
+            "TV",
+            Some("2005-04-15"),
+            None,
+            None,
+            today,
+        );
+        assert!(doraemon_b.is_ongoing);
+        assert_eq!(doraemon_b.air_status.as_deref(), Some("AIRING"));
+
+        // Dynamic is_ongoing: finite 64-ep series whose last ep aired 45d ago -> flips to FINISHED
+        let mut finished_long_b = BroadcastInfo {
+            end_date: Some("2026-11-15".to_string()),
+            is_ongoing: true,
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut finished_long_b),
+            "TV",
+            Some("2025-07-01"),
+            Some(64),
+            None,
+            today,
+        );
+        assert!(!finished_long_b.is_ongoing);
+        assert_eq!(finished_long_b.air_status.as_deref(), Some("FINISHED"));
     }
 }

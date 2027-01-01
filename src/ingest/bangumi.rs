@@ -21,7 +21,7 @@ use crate::identity::{
 };
 use crate::models::TagCount;
 use crate::schedule::{
-    compute_broadcast_info, is_single_release_format, BroadcastComputeInput,
+    compute_broadcast_info, is_serial_broadcast_format, BroadcastComputeInput,
     DEFAULT_SEASON_CUTOFF_DAY,
 };
 
@@ -1622,7 +1622,7 @@ fn materialize_anime_schedule_meta(
             },
             season_cutoff_day,
         );
-        if is_single_release_format(&format) && info.is_ongoing {
+        if !is_serial_broadcast_format(&format) && info.is_ongoing {
             info.is_ongoing = false;
             info.schedule_tags.retain(|t| t != "ONGOING");
         }

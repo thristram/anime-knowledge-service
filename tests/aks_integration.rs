@@ -1570,7 +1570,15 @@ async fn schedule_api_broadcast_tags_and_live_overlay() {
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(archive_dir.join("subject.jsonlines"), subject_lines).unwrap();
-    std::fs::write(archive_dir.join("episode.jsonlines"), "").unwrap();
+    let ongoing_ep = json!({
+        "id": 950003, "subject_id": 50003, "type": 0, "sort": 1200.0, "ep": 1200,
+        "name": "第1200話", "name_cn": "", "airdate": "2099-01-01"
+    });
+    std::fs::write(
+        archive_dir.join("episode.jsonlines"),
+        ongoing_ep.to_string(),
+    )
+    .unwrap();
     std::fs::write(archive_dir.join("person.jsonlines"), "").unwrap();
     std::fs::write(archive_dir.join("character.jsonlines"), "").unwrap();
 

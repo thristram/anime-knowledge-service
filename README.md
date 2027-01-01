@@ -114,3 +114,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0009](docs/adr/0009-embedded-tantivy-search-and-parallel-registry-queries.md) | Embedded Tantivy search (CJK 2-gram, Pinyin, typo tolerance), single-hop expansion & parallel Postgres queries |
 | [ADR 0010](docs/adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md) | Local SQLite registry mirror (`MirroredRegistryStore`) & single-hop `workMembers` detail hydration |
 | [ADR 0011](docs/adr/0011-sqlite-local-mirror-tradeoffs-and-scaling-playbook.md) | Local SQLite read-replica mirror trade-offs, bottlenecks & high-TPS scaling playbook |
+| [ADR 0012](docs/adr/0012-dynamic-air-status-is-ongoing-and-episode-count-heuristics.md) | Dynamic `airStatus` / `isOngoing` evaluation, `mainEpisodeCount` & date precision heuristics (plus known pitfalls) |
