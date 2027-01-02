@@ -1130,6 +1130,8 @@ impl RegistryStore for SqliteRegistryStore {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        // Atomically replace the overlay table so prior-season ghost CALENDAR rows are pruned immediately.
+        tx.execute("DELETE FROM live_schedule_overlay", [])?;
         let mut stmt = tx.prepare(
             "INSERT INTO live_schedule_overlay (aks_id, payload_json, source, synced_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1469,5 +1471,65 @@ mod tests {
 
         let bad = open_registry_store(Some("mysql://invalid"), &tmp.path().join("r.db")).await;
         assert!(bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_schedule_overlay_batch_replaces_stale_rows_and_preserves_on_empty() {
+        let store = SqliteRegistryStore::open_in_memory().unwrap();
+        let now_str = Utc::now().to_rfc3339();
+        let expires_str = (Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+        let make_entry = |id: &str, source: &str| ScheduleOverlayEntry {
+            subject: SubjectSummary {
+                id: id.to_string(),
+                work_id: None,
+                media_type: "ANIME".to_string(),
+                format: "TV".to_string(),
+                names: crate::models::LocalizedNames {
+                    original: id.to_string(),
+                    zh: None,
+                    en: None,
+                    aliases: Vec::new(),
+                },
+                air_date: Some("2027-01-01".to_string()),
+                total_episodes: Some(12),
+                score: None,
+                rank: None,
+                images: None,
+                external_refs: Vec::new(),
+                broadcast: None,
+            },
+            broadcast: BroadcastInfo::default(),
+            nsfw: false,
+            source: source.to_string(),
+            synced_at: now_str.clone(),
+            expires_at: expires_str.clone(),
+        };
+
+        let stale = make_entry("aks_subj_stale", "CALENDAR");
+        let keep = make_entry("aks_subj_keep", "SEARCH_WINDOW");
+        assert_eq!(
+            store
+                .upsert_schedule_overlay_batch(&[stale, keep.clone()])
+                .await
+                .unwrap(),
+            2
+        );
+        let (rows, _) = store.list_schedule_overlay().await.unwrap();
+        assert_eq!(rows.len(), 2);
+
+        // Replacing with only `keep` must prune `aks_subj_stale`.
+        assert_eq!(
+            store.upsert_schedule_overlay_batch(&[keep]).await.unwrap(),
+            1
+        );
+        let (rows, _) = store.list_schedule_overlay().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject.id, "aks_subj_keep");
+
+        // An empty batch must not wipe existing overlay rows.
+        assert_eq!(store.upsert_schedule_overlay_batch(&[]).await.unwrap(), 0);
+        let (rows, _) = store.list_schedule_overlay().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject.id, "aks_subj_keep");
     }
 }

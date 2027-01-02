@@ -951,6 +951,11 @@ impl RegistryStore for PostgresRegistryStore {
             expires_ats.push(entry.expires_at.clone());
         }
 
+        let mut tx = self.pool.begin().await?;
+        // Atomically replace the overlay table so prior-season ghost CALENDAR rows are pruned immediately.
+        sqlx::query("DELETE FROM live_schedule_overlay")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO live_schedule_overlay (aks_id, payload_json, source, synced_at, expires_at)
              SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
@@ -965,8 +970,9 @@ impl RegistryStore for PostgresRegistryStore {
         .bind(&sources)
         .bind(&synced_ats)
         .bind(&expires_ats)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(entries.len())
     }
 
