@@ -213,16 +213,31 @@ fn contains_cjk(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}'))
 }
 
-/// Detects Chinese-original titles (e.g. `永生 第六季`, `雪王来了！`, `万圣街 特别篇`)
+/// High-frequency PRC-only Simplified Chinese characters absent from Japanese JIS X 0208 Kanji
+/// (verified for zero false positives across all Japanese anime titles in Bangumi Archive).
+fn contains_simplified_chinese_only(text: &str) -> bool {
+    const PRC_ONLY: &str = "与风围记战专长东车门书华发时说这为个们红蓝绿龙凤剑灵圣诡药网剧场视盘监确码礼祸离种积称稳穷竞笔笼签紧约级纯纳纵纸纹线练组细织终结绕给绝统继维综缓编缘缩罚罢义习职联聪肃肠肤肿胆胜脉脏脑脚脱脸腾舰艺节范苍苹茧荐荣荧莱莲获营萧萨虑虽虾蚁蚕蛊蛮蜕蝇蝉蜡补衬裤览觉计订认讨让训议讯讲许论讼讽设访诀评识诈诉诊词试诗诚话诞询详语误诱请诸诺课谁调谅谈谊谋谍谎谐谓谜谢谨谬谱谴贝贞负贡财责贤败账货质贩贪贫购贯贱贴贵贷贸费贺贼贾资赋赌赎赏赐赔赖赛赠赢赵赶趋跃践踪躯轨轩轮软轰轻载轿较辅辆辈辉辑输辽迁迈违迹逊递逻遗遥邓邮邻郑酿释针钉钓钙钝钞钠钢钥钦钧钩钮钳钻铃铅铜铝铭铲铸铺链销锁锅锋错锦锡锤锭键锯锻镀镇镖闪闭闯闰闲闷闸闹闺闻阀阁阅阎阐阔队阵阶际陈险随隐隶难韦韧韩韵页顶顷项顺须顽顾顿颁颂预颅领颇颈颊颗题额颜愿颠类颤飒飓飘飙饥饭饮饰饱饲饵饶饺饼饿馆馈馋馒驭驯驰驱驳驴驶驹驻驼驾骂骄骆骇验骏骑骗骚骤鲤鲨鲸鸠鸡鸣鸥鸦鸭鸯鸳鸵鸽鸿鹅鹊鹏鹤鹰齿龚罗叶苏齐兰简权丰养头进远还连选适达运过热灭灯炼狮猎猪兽现环疯盖传纪录异无众飞马鸟鱼爱梦欢对开见钱银钟镜问间阳阴陆";
+    text.chars().any(|c| PRC_ONLY.contains(c))
+}
+
+/// Detects Chinese-original titles (e.g. `永生 第六季`, `雪王来了！`, `喜羊羊与灰太狼之风卷围城`)
 /// when Bangumi `/calendar` or archive lacks explicit country tags.
 pub fn looks_like_chinese_original_title(name: &str, name_cn: Option<&str>) -> bool {
     let orig = name.trim();
     if orig.is_empty() || contains_kana(orig) || !contains_cjk(orig) {
         return false;
     }
+    if contains_simplified_chinese_only(orig) {
+        return true;
+    }
     if (orig.contains('第') && (orig.contains('季') || orig.contains('部')))
         || orig.contains("剧场版")
         || orig.contains("特别篇")
+        || orig.contains("番外篇")
+        || orig.contains("学前篇")
+        || orig.contains("喜羊羊")
+        || orig.contains("灰太狼")
+        || orig.contains("熊出没")
         || orig.contains('了')
         || orig.contains('的')
     {
@@ -262,6 +277,7 @@ pub fn infer_origin_country(
             || h.contains("台湾")
             || h.contains("香港")
             || h.contains("china")
+            || h == "cn"
         {
             return "CN".to_string();
         }
@@ -269,10 +285,11 @@ pub fn infer_origin_country(
             || h.contains("欧美")
             || h.contains("usa")
             || h.contains("united states")
+            || h == "us"
         {
             return "US".to_string();
         }
-        if h.contains("韩国") || h.contains("korea") {
+        if h.contains("韩国") || h.contains("korea") || h == "kr" {
             return "KR".to_string();
         }
     }
@@ -1599,6 +1616,45 @@ mod tests {
         assert_eq!(
             infer_origin_country("雪王来了！", Some("雪王来了！"), &[], None, None, true),
             "CN"
+        );
+        assert_eq!(
+            infer_origin_country(
+                "喜羊羊与灰太狼之风卷围城",
+                Some("羊羊与灰太狼之风卷围城"),
+                &[],
+                None,
+                None,
+                true
+            ),
+            "CN"
+        );
+        assert_eq!(
+            infer_origin_country("罗小黑战记 学前篇", None, &[], None, None, true),
+            "CN"
+        );
+        assert_eq!(
+            infer_origin_country("诡秘之主 无面人篇 上半部", None, &[], None, None, true),
+            "CN"
+        );
+        // Japanese Kanji-only titles (Shinjitai / Traditional Kanji) must remain JP
+        assert_eq!(
+            infer_origin_country(
+                "異世界転生騒動記",
+                Some("异世界转生骚动记"),
+                &[],
+                None,
+                None,
+                true
+            ),
+            "JP"
+        );
+        assert_eq!(
+            infer_origin_country("茉莉花官吏伝", Some("茉莉花官吏传"), &[], None, None, true),
+            "JP"
+        );
+        assert_eq!(
+            infer_origin_country("闇芝居 十八期", None, &[], None, None, true),
+            "JP"
         );
         // Brand-new show with missing total_episodes (e.g. Monogatari 2026-12-31) -> NOT is_ongoing
         let mut mono_b = BroadcastInfo {

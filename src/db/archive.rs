@@ -20,9 +20,8 @@ use crate::models::{
     TagCount, VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
 };
 use crate::schedule::{
-    compute_broadcast_info, looks_like_chinese_original_title, matches_schedule_query,
-    reconcile_broadcast_and_episodes, BroadcastComputeInput, NormalizedScheduleQuery,
-    ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
+    compute_broadcast_info, matches_schedule_query, reconcile_broadcast_and_episodes,
+    BroadcastComputeInput, NormalizedScheduleQuery, ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
 };
 
 pub const ARCHIVE_SCHEMA_VERSION: &str = "3";
@@ -1927,6 +1926,57 @@ impl ArchiveDb {
         Ok(out)
     }
 
+    pub fn get_subject_tags_and_origin_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (Vec<TagCount>, String)>> {
+        let mut out = std::collections::HashMap::new();
+        if aks_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().unwrap();
+        let sql = if self.has_schedule_meta {
+            "SELECT s.name, s.name_cn, s.tags_json, COALESCE(m.origin_country, 'UNKNOWN')
+             FROM subjects s
+             LEFT JOIN anime_schedule_meta m ON m.aks_id = s.aks_id
+             WHERE s.aks_id = ?1"
+        } else {
+            "SELECT s.name, s.name_cn, s.tags_json, 'UNKNOWN'
+             FROM subjects s
+             WHERE s.aks_id = ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        for id in aks_ids {
+            let row = stmt
+                .query_row(params![id], |r| {
+                    let orig_name: String = r.get(0)?;
+                    let zh_name: Option<String> = r.get(1)?;
+                    let tags_json: String = r.get(2)?;
+                    let mut origin: String = r.get(3)?;
+                    let tags: Vec<TagCount> = serde_json::from_str(&tags_json).unwrap_or_default();
+                    let inferred = crate::schedule::infer_origin_country(
+                        &orig_name,
+                        zh_name.as_deref(),
+                        &tags,
+                        None,
+                        None,
+                        false,
+                    );
+                    if matches!(inferred.as_str(), "CN" | "KR" | "US")
+                        || (origin == "UNKNOWN" && inferred != "UNKNOWN")
+                    {
+                        origin = inferred;
+                    }
+                    Ok((tags, origin))
+                })
+                .optional()?;
+            if let Some(pair) = row {
+                out.insert(id.clone(), pair);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn query_anime_schedule(
         &self,
         q: &NormalizedScheduleQuery,
@@ -1944,7 +1994,7 @@ impl ArchiveDb {
                         m.end_date, m.end_season, m.airing_seasons_json,
                         m.airing_seasons_truncated, m.cour_count, m.run_type, m.is_ongoing,
                         m.broadcast_weekday, m.broadcast_time, m.schedule_tags_json,
-                        wm.work_aks_id, s.rank
+                        wm.work_aks_id, s.rank, s.tags_json
                  FROM anime_schedule_meta m
                  JOIN subjects s ON s.aks_id = m.aks_id
                  LEFT JOIN archive_work_members wm ON wm.subject_aks_id = s.aks_id
@@ -1979,10 +2029,21 @@ impl ArchiveDb {
                 let total_episodes: Option<i64> = r.get(9)?;
                 let orig_name: String = r.get(4)?;
                 let zh_name: Option<String> = r.get(5)?;
-                if info.origin_country == "JP"
-                    && looks_like_chinese_original_title(&orig_name, zh_name.as_deref())
+                let subj_tags_json: String = r.get(28)?;
+                let subj_tags: Vec<TagCount> =
+                    serde_json::from_str(&subj_tags_json).unwrap_or_default();
+                let inferred_country = crate::schedule::infer_origin_country(
+                    &orig_name,
+                    zh_name.as_deref(),
+                    &subj_tags,
+                    None,
+                    None,
+                    false,
+                );
+                if matches!(inferred_country.as_str(), "CN" | "KR" | "US")
+                    || (info.origin_country == "UNKNOWN" && inferred_country != "UNKNOWN")
                 {
-                    info.origin_country = "CN".to_string();
+                    info.origin_country = inferred_country;
                 }
                 reconcile_broadcast_and_episodes(
                     Some(&mut info),

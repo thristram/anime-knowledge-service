@@ -2253,9 +2253,29 @@ impl AksService {
         let (overlay_entries, overlay_synced_at) = overlay_res.unwrap_or_default();
         let mut reg_refs_map = reg_refs_res.unwrap_or_default();
 
+        let overlay_ids: Vec<String> = overlay_entries
+            .iter()
+            .map(|ov| ov.subject.id.clone())
+            .collect();
+        let archive_origin_map = archive
+            .as_ref()
+            .and_then(|arc| arc.get_subject_tags_and_origin_batch(&overlay_ids).ok())
+            .unwrap_or_default();
+
         let mut overlay_used = false;
         let mut overlay_only_ids: Vec<String> = Vec::new();
         for mut ov in overlay_entries {
+            // Bangumi `/calendar` entries carry no tags; reconcile against archive.db tags/origin
+            // (and simplified Chinese title heuristics) before filtering so CN/KR/US shows never
+            // leak into JP schedules or clobber archive.db's authoritative origin_country.
+            if let Some((_arc_tags, arc_origin)) = archive_origin_map.get(&ov.subject.id) {
+                if matches!(arc_origin.as_str(), "CN" | "KR" | "US")
+                    || (ov.source == "CALENDAR" && arc_origin != "UNKNOWN")
+                    || (ov.broadcast.origin_country == "UNKNOWN" && arc_origin != "UNKNOWN")
+                {
+                    ov.broadcast.origin_country = arc_origin.clone();
+                }
+            }
             if ov.broadcast.origin_country == "JP"
                 && looks_like_chinese_original_title(
                     &ov.subject.names.original,
@@ -2294,8 +2314,10 @@ impl AksService {
                             if merged_b.broadcast_time.is_none() {
                                 merged_b.broadcast_time = prev_b.broadcast_time.clone();
                             }
-                            if merged_b.origin_country == "UNKNOWN"
-                                && prev_b.origin_country != "UNKNOWN"
+                            if matches!(prev_b.origin_country.as_str(), "CN" | "KR" | "US")
+                                || (ov.source == "CALENDAR" && prev_b.origin_country != "UNKNOWN")
+                                || (merged_b.origin_country == "UNKNOWN"
+                                    && prev_b.origin_country != "UNKNOWN")
                             {
                                 merged_b.origin_country = prev_b.origin_country.clone();
                             }
@@ -2574,9 +2596,31 @@ impl AksService {
             }
         }
 
+        // Enrich tagless Bangumi `/calendar` entries with archive.db tags & origin_country
+        // so stored `live_schedule_overlay` rows classify CN/KR/US anime accurately.
+        let archive = self.snapshots.current().await;
+        let merged_ids: Vec<String> = merged.keys().cloned().collect();
+        let archive_tags_map = archive
+            .as_ref()
+            .and_then(|arc| arc.get_subject_tags_and_origin_batch(&merged_ids).ok())
+            .unwrap_or_default();
+
         let entries: Vec<ScheduleOverlayEntry> = merged
             .into_values()
-            .map(|(subj, weekday_hint, src)| {
+            .map(|(mut subj, weekday_hint, src)| {
+                let archive_origin_hint =
+                    if let Some((arc_tags, arc_origin)) = archive_tags_map.get(&subj.id) {
+                        if subj.tags.is_empty() && !arc_tags.is_empty() {
+                            subj.tags = arc_tags.clone();
+                        }
+                        if arc_origin != "UNKNOWN" {
+                            Some(arc_origin.as_str())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                 let broadcast = compute_broadcast_info(
                     &BroadcastComputeInput {
                         name: &subj.names.original,
@@ -2588,7 +2632,7 @@ impl AksService {
                         broadcast_weekday_hint: weekday_hint,
                         broadcast_time_hint: None,
                         tv_station_hint: None,
-                        country_hint: None,
+                        country_hint: archive_origin_hint,
                     },
                     cutoff,
                 );
