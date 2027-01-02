@@ -258,21 +258,22 @@ impl BangumiLiveClient {
         out
     }
 
-    /// Fetch anime subjects whose air_date falls within `[start_date, end_date]` (inclusive).
+    /// Fetch anime subjects whose air_date falls within `[start_date, end_date]` (inclusive),
+    /// returning `(page_items, total_matching)` with Bangumi official `meta_tags`.
     pub async fn search_anime_by_air_date(
         &self,
         start_date: &str,
         end_date: &str,
         limit: usize,
         offset: usize,
-    ) -> Vec<Subject> {
+    ) -> (Vec<Subject>, usize) {
         if !self.guard.acquire().await {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let url = format!("{}/v0/search/subjects", self.api_base);
         let body = serde_json::json!({
             "keyword": "",
-            "sort": "rank",
+            "sort": "match",
             "filter": {
                 "type": [2],
                 "air_date": [format!(">={start_date}"), format!("<={end_date}")]
@@ -282,7 +283,7 @@ impl BangumiLiveClient {
             .http
             .post(&url)
             .query(&[
-                ("limit", limit.clamp(1, 50).to_string()),
+                ("limit", limit.clamp(1, 20).to_string()),
                 ("offset", offset.to_string()),
             ])
             .json(&body)
@@ -293,23 +294,25 @@ impl BangumiLiveClient {
             Ok(r) => {
                 tracing::warn!("Bangumi air_date search returned {}", r.status());
                 self.guard.record_failure();
-                return Vec::new();
+                return (Vec::new(), 0);
             }
             Err(err) => {
                 tracing::warn!("Bangumi air_date search error: {err}");
                 self.guard.record_failure();
-                return Vec::new();
+                return (Vec::new(), 0);
             }
         };
         let data: Value = match resp.json().await {
             Ok(v) => v,
             Err(_) => {
                 self.guard.record_failure();
-                return Vec::new();
+                return (Vec::new(), 0);
             }
         };
         self.guard.record_success();
-        data.get("data")
+        let total = data.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let items = data
+            .get("data")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
@@ -319,7 +322,8 @@ impl BangumiLiveClient {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (items, total)
     }
 }
 
@@ -412,7 +416,7 @@ fn parse_v0_subject(v: &Value, bgm_id: i64) -> Option<Subject> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let tags = v
+    let mut tags: Vec<TagCount> = v
         .get("tags")
         .and_then(|x| x.as_array())
         .map(|arr| {
@@ -427,6 +431,22 @@ fn parse_v0_subject(v: &Value, bgm_id: i64) -> Option<Subject> {
                 .collect()
         })
         .unwrap_or_default();
+
+    // Preserve Bangumi official `meta_tags` (e.g. "日本", "中国", "欧美", "韩国")
+    // which drive Bangumi's authoritative region filters.
+    if let Some(meta_arr) = v.get("meta_tags").and_then(|x| x.as_array()) {
+        for raw in meta_arr {
+            let Some(mt) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !tags.iter().any(|t| t.name.eq_ignore_ascii_case(mt)) {
+                tags.push(TagCount {
+                    name: mt.to_string(),
+                    count: 0,
+                });
+            }
+        }
+    }
 
     Some(Subject {
         id: aks_subject_id_from_bgm(bgm_id),

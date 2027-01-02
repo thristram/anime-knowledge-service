@@ -10,7 +10,7 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 - Made `broadcast.airStatus` (`UPCOMING` | `AIRING` | `FINISHED`) and `broadcast.isOngoing` dynamically evaluated at serve time against `Utc::now().date_naive()`, fixing 3,668+ false `is_ongoing=1` archive rows (`MOVIE`/`OVA`/antiques) and requiring `>= 365 days` run history before unbounded series qualify as long-running/ongoing.
 - Added authoritative `Subject.mainEpisodeCount` and `Subject.airedEpisodeCount` alongside `totalEpisodes`, and preserved partial Bangumi air-date precision (`YYYY` / `YYYY-MM` / `YYYY-MM-DD`) without fabricating `-01`.
-- Added `SubjectSummary.rank`, implemented true `RANK_ASC` sorting in `get_anime_schedule`, raised schedule `limit` clamp `200 -> 500`, excluded legacy `YYYY-01-01` year-only TBA placeholders from seasonal schedule queries, and fixed `infer_origin_country` so Chinese-original titles (`CN`) are no longer misclassified as `JP`.
+- Added `SubjectSummary.rank`, implemented true `RANK_ASC` sorting in `get_anime_schedule`, raised schedule `limit` clamp `200 -> 500`, excluded legacy `YYYY-01-01` year-only TBA placeholders from seasonal schedule queries, and switched `infer_origin_country` strictly to Bangumi `meta_tags`/explicit region tags (paginating `/v0/search/subjects` `sort=match` + enriching tagless `/calendar` entries via `/v0/subjects/{id}` `meta_tags`, with untagged entries classified as `UNKNOWN` rather than guessed as `JP`).
 
 ---
 

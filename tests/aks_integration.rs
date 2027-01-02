@@ -1545,6 +1545,7 @@ async fn schedule_api_broadcast_tags_and_live_overlay() {
             "id": 50002, "type": 2, "platform": 1, "name": "二期クールテスト", "name_cn": "半年番测试",
             "date": "2026-07-05", "eps": 24, "score": 8.5, "nsfw": false,
             "infobox": "{{Infobox animanga/TVAnime\n|放送星期= 星期三\n|放送时间= 22:00\n}}",
+            "meta_tags": ["TV", "日本"],
             "tags": [{"name": "TV", "count": 20}]
         }),
         json!({
@@ -1605,7 +1606,22 @@ async fn schedule_api_broadcast_tags_and_live_overlay() {
         )
         .route(
             "/v0/search/subjects",
-            axum::routing::post(|| async { Json(json!({ "data": [] })) }),
+            axum::routing::post(|| async { Json(json!({ "total": 0, "data": [] })) }),
+        )
+        .route(
+            "/v0/subjects/59999",
+            axum::routing::get(|| async {
+                Json(json!({
+                    "id": 59999,
+                    "type": 2,
+                    "platform": "TV",
+                    "name": "新作ライブアニメ",
+                    "name_cn": "最新未入库新番",
+                    "date": "2026-07-03",
+                    "meta_tags": ["TV", "日本"],
+                    "tags": []
+                }))
+            }),
         );
     let _mock_task = tokio::spawn(async move {
         let _ = axum::serve(listener, bgm_mock).await;

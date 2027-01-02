@@ -1952,9 +1952,8 @@ impl ArchiveDb {
                     let orig_name: String = r.get(0)?;
                     let zh_name: Option<String> = r.get(1)?;
                     let tags_json: String = r.get(2)?;
-                    let mut origin: String = r.get(3)?;
                     let tags: Vec<TagCount> = serde_json::from_str(&tags_json).unwrap_or_default();
-                    let inferred = crate::schedule::infer_origin_country(
+                    let origin = crate::schedule::infer_origin_country(
                         &orig_name,
                         zh_name.as_deref(),
                         &tags,
@@ -1962,11 +1961,6 @@ impl ArchiveDb {
                         None,
                         false,
                     );
-                    if matches!(inferred.as_str(), "CN" | "KR" | "US")
-                        || (origin == "UNKNOWN" && inferred != "UNKNOWN")
-                    {
-                        origin = inferred;
-                    }
                     Ok((tags, origin))
                 })
                 .optional()?;
@@ -2032,7 +2026,8 @@ impl ArchiveDb {
                 let subj_tags_json: String = r.get(28)?;
                 let subj_tags: Vec<TagCount> =
                     serde_json::from_str(&subj_tags_json).unwrap_or_default();
-                let inferred_country = crate::schedule::infer_origin_country(
+                // Strict tag-only origin classification: never guess or default tagless entries to JP.
+                info.origin_country = crate::schedule::infer_origin_country(
                     &orig_name,
                     zh_name.as_deref(),
                     &subj_tags,
@@ -2040,11 +2035,6 @@ impl ArchiveDb {
                     None,
                     false,
                 );
-                if matches!(inferred_country.as_str(), "CN" | "KR" | "US")
-                    || (info.origin_country == "UNKNOWN" && inferred_country != "UNKNOWN")
-                {
-                    info.origin_country = inferred_country;
-                }
                 reconcile_broadcast_and_episodes(
                     Some(&mut info),
                     &format,

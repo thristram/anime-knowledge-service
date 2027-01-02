@@ -29,8 +29,8 @@ use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
 use crate::providers::tmdb::TmdbLiveClient;
 use crate::schedule::{
     compute_broadcast_info, current_season, date_window_for_seasons, is_legacy_year_only_tba,
-    looks_like_chinese_original_title, matches_schedule_query, next_season,
-    normalize_schedule_query, reconcile_broadcast_and_episodes, BroadcastComputeInput,
+    matches_schedule_query, next_season, normalize_schedule_query,
+    reconcile_broadcast_and_episodes, BroadcastComputeInput,
 };
 use crate::snapshot::manager::SnapshotManager;
 
@@ -2265,24 +2265,17 @@ impl AksService {
         let mut overlay_used = false;
         let mut overlay_only_ids: Vec<String> = Vec::new();
         for mut ov in overlay_entries {
-            // Bangumi `/calendar` entries carry no tags; reconcile against archive.db tags/origin
-            // (and simplified Chinese title heuristics) before filtering so CN/KR/US shows never
-            // leak into JP schedules or clobber archive.db's authoritative origin_country.
+            // Reconcile overlay originCountry with archive.db explicit region tags:
+            // - Overlay enriched via Bangumi `meta_tags` (SEARCH_WINDOW / CALENDAR_ENRICHED) is authoritative.
+            // - For legacy tagless CALENDAR rows, fall back to archive.db's explicit region tag (or UNKNOWN).
             if let Some((_arc_tags, arc_origin)) = archive_origin_map.get(&ov.subject.id) {
-                if matches!(arc_origin.as_str(), "CN" | "KR" | "US")
-                    || (ov.source == "CALENDAR" && arc_origin != "UNKNOWN")
-                    || (ov.broadcast.origin_country == "UNKNOWN" && arc_origin != "UNKNOWN")
+                if (ov.broadcast.origin_country == "UNKNOWN" && arc_origin != "UNKNOWN")
+                    || ov.source == "CALENDAR"
                 {
                     ov.broadcast.origin_country = arc_origin.clone();
                 }
-            }
-            if ov.broadcast.origin_country == "JP"
-                && looks_like_chinese_original_title(
-                    &ov.subject.names.original,
-                    ov.subject.names.zh.as_deref(),
-                )
-            {
-                ov.broadcast.origin_country = "CN".to_string();
+            } else if ov.source == "CALENDAR" {
+                ov.broadcast.origin_country = "UNKNOWN".to_string();
             }
             if let Some(match_meta) =
                 matches_schedule_query(&ov.broadcast, &ov.subject.format, ov.nsfw, &q)
@@ -2314,10 +2307,8 @@ impl AksService {
                             if merged_b.broadcast_time.is_none() {
                                 merged_b.broadcast_time = prev_b.broadcast_time.clone();
                             }
-                            if matches!(prev_b.origin_country.as_str(), "CN" | "KR" | "US")
-                                || (ov.source == "CALENDAR" && prev_b.origin_country != "UNKNOWN")
-                                || (merged_b.origin_country == "UNKNOWN"
-                                    && prev_b.origin_country != "UNKNOWN")
+                            if merged_b.origin_country == "UNKNOWN"
+                                && prev_b.origin_country != "UNKNOWN"
                             {
                                 merged_b.origin_country = prev_b.origin_country.clone();
                             }
@@ -2552,10 +2543,24 @@ impl AksService {
         }
 
         let calendar_items = self.bgm.get_calendar().await;
-        let search_items = self
-            .bgm
-            .search_anime_by_air_date(&window_start, &window_end, 50, 0)
-            .await;
+        // Paginate Bangumi `/v0/search/subjects` (`sort=match`, 20/page, up to 240 items)
+        // so current + next season anime carry authoritative Bangumi `meta_tags`.
+        let mut search_items: Vec<Subject> = Vec::new();
+        let page_size: usize = 20;
+        let max_search_items: usize = 240;
+        let mut offset: usize = 0;
+        loop {
+            let (page, total) = self
+                .bgm
+                .search_anime_by_air_date(&window_start, &window_end, page_size, offset)
+                .await;
+            let got = page.len();
+            search_items.extend(page);
+            offset += got;
+            if got < page_size || offset >= total || offset >= max_search_items {
+                break;
+            }
+        }
 
         let calendar_count = calendar_items.len();
         let search_window_count = search_items.len();
@@ -2567,7 +2572,7 @@ impl AksService {
         }
         for subj in search_items {
             match merged.get_mut(&subj.id) {
-                Some((existing, _wd, _src)) => {
+                Some((existing, _wd, src)) => {
                     if existing.air_date.is_none() {
                         existing.air_date = subj.air_date;
                     }
@@ -2583,8 +2588,9 @@ impl AksService {
                     if existing.names.zh.is_none() {
                         existing.names.zh = subj.names.zh;
                     }
-                    if existing.tags.is_empty() {
+                    if existing.tags.is_empty() && !subj.tags.is_empty() {
                         existing.tags = subj.tags;
+                        *src = "CALENDAR_ENRICHED";
                     }
                     if existing.format == "OTHER" && subj.format != "OTHER" {
                         existing.format = subj.format;
@@ -2596,8 +2602,8 @@ impl AksService {
             }
         }
 
-        // Enrich tagless Bangumi `/calendar` entries with archive.db tags & origin_country
-        // so stored `live_schedule_overlay` rows classify CN/KR/US anime accurately.
+        // Enrich remaining tagless `/calendar` entries from archive.db tags first,
+        // then fetch Bangumi `/v0/subjects/{id}` `meta_tags` for the few still missing region tags.
         let archive = self.snapshots.current().await;
         let merged_ids: Vec<String> = merged.keys().cloned().collect();
         let archive_tags_map = archive
@@ -2605,22 +2611,58 @@ impl AksService {
             .and_then(|arc| arc.get_subject_tags_and_origin_batch(&merged_ids).ok())
             .unwrap_or_default();
 
+        let mut needs_live_meta: Vec<(String, i64)> = Vec::new();
+        for (id, (subj, _wd, src)) in merged.iter_mut() {
+            if let Some((arc_tags, arc_origin)) = archive_tags_map.get(id) {
+                if subj.tags.is_empty() && !arc_tags.is_empty() {
+                    subj.tags = arc_tags.clone();
+                }
+                if arc_origin != "UNKNOWN" && *src == "CALENDAR" {
+                    *src = "CALENDAR_ENRICHED";
+                }
+            }
+            let current_origin = crate::schedule::infer_origin_country(
+                &subj.names.original,
+                subj.names.zh.as_deref(),
+                &subj.tags,
+                None,
+                None,
+                false,
+            );
+            if current_origin == "UNKNOWN" && needs_live_meta.len() < 40 {
+                if let Some(bgm_id) = subj
+                    .external_refs
+                    .iter()
+                    .find(|r| r.provider == "bangumi")
+                    .and_then(|r| r.external_id.parse::<i64>().ok())
+                {
+                    needs_live_meta.push((id.clone(), bgm_id));
+                }
+            }
+        }
+
+        for (id, bgm_id) in needs_live_meta {
+            if let Some(full) = self.bgm.get_subject(bgm_id).await {
+                if let Some((existing, _wd, src)) = merged.get_mut(&id) {
+                    if !full.tags.is_empty() {
+                        existing.tags = full.tags;
+                        if *src == "CALENDAR" {
+                            *src = "CALENDAR_ENRICHED";
+                        }
+                    }
+                    if existing.total_episodes.is_none() {
+                        existing.total_episodes = full.total_episodes;
+                    }
+                    if existing.format == "OTHER" && full.format != "OTHER" {
+                        existing.format = full.format;
+                    }
+                }
+            }
+        }
+
         let entries: Vec<ScheduleOverlayEntry> = merged
             .into_values()
-            .map(|(mut subj, weekday_hint, src)| {
-                let archive_origin_hint =
-                    if let Some((arc_tags, arc_origin)) = archive_tags_map.get(&subj.id) {
-                        if subj.tags.is_empty() && !arc_tags.is_empty() {
-                            subj.tags = arc_tags.clone();
-                        }
-                        if arc_origin != "UNKNOWN" {
-                            Some(arc_origin.as_str())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+            .map(|(subj, weekday_hint, src)| {
                 let broadcast = compute_broadcast_info(
                     &BroadcastComputeInput {
                         name: &subj.names.original,
@@ -2632,7 +2674,7 @@ impl AksService {
                         broadcast_weekday_hint: weekday_hint,
                         broadcast_time_hint: None,
                         tv_station_hint: None,
-                        country_hint: archive_origin_hint,
+                        country_hint: None,
                     },
                     cutoff,
                 );

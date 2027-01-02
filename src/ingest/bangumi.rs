@@ -62,26 +62,43 @@ fn merge_aliases(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
     out
 }
 
-fn parse_top_tags(val: Option<&Value>) -> Vec<TagCount> {
-    let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut tags: Vec<TagCount> = arr
-        .iter()
-        .filter_map(|t| {
-            let name = t.get("name")?.as_str()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let count = t.get("count").and_then(|c| c.as_i64()).unwrap_or(0);
-            Some(TagCount {
-                name: name.to_string(),
-                count,
-            })
+fn parse_top_tags(val: Option<&Value>, meta_tags_val: Option<&Value>) -> Vec<TagCount> {
+    let mut tags: Vec<TagCount> = val
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let count = t.get("count").and_then(|c| c.as_i64()).unwrap_or(0);
+                    Some(TagCount {
+                        name: name.to_string(),
+                        count,
+                    })
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     tags.sort_by_key(|a| std::cmp::Reverse(a.count));
     tags.truncate(MAX_TAGS);
+
+    // Guarantee Bangumi official `meta_tags` (e.g. "日本", "中国", "欧美", "韩国", "TV")
+    // are always preserved alongside top user tags.
+    if let Some(meta_arr) = meta_tags_val.and_then(|v| v.as_array()) {
+        for raw in meta_arr {
+            let Some(name) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !tags.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+                tags.push(TagCount {
+                    name: name.to_string(),
+                    count: 0,
+                });
+            }
+        }
+    }
     tags
 }
 
@@ -237,7 +254,7 @@ pub fn build_archive_db_with_cutoff(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_chars(s, MAX_SUMMARY_CHARS));
-            let tags = parse_top_tags(rec.get("tags"));
+            let tags = parse_top_tags(rec.get("tags"), rec.get("meta_tags"));
             let aks_id = aks_subject_id_from_bgm(bgm_id);
 
             insert_subject.execute(params![
