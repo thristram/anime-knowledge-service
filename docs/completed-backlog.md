@@ -4,6 +4,16 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## Dynamic `airStatus`/`isOngoing`, Partial Date Precision, True `RANK_ASC` & Schedule Hygiene *(Implemented & Verified Live on OCI)*
+
+> **Status**: Implemented in `src/schedule.rs`, `src/bangumi/infobox.rs`, `src/db/archive.rs`, `src/models.rs`, and `src/service.rs`. Verified live on OCI (`22` unit tests + `5` integration tests passing). See [ADR 0011](adr/0011-sqlite-local-mirror-tradeoffs-and-scaling-playbook.md) and [ADR 0012](adr/0012-dynamic-air-status-is-ongoing-and-episode-count-heuristics.md).
+
+- Made `broadcast.airStatus` (`UPCOMING` | `AIRING` | `FINISHED`) and `broadcast.isOngoing` dynamically evaluated at serve time against `Utc::now().date_naive()`, fixing 3,668+ false `is_ongoing=1` archive rows (`MOVIE`/`OVA`/antiques) and requiring `>= 365 days` run history before unbounded series qualify as long-running/ongoing.
+- Added authoritative `Subject.mainEpisodeCount` and `Subject.airedEpisodeCount` alongside `totalEpisodes`, and preserved partial Bangumi air-date precision (`YYYY` / `YYYY-MM` / `YYYY-MM-DD`) without fabricating `-01`.
+- Added `SubjectSummary.rank`, implemented true `RANK_ASC` sorting in `get_anime_schedule`, raised schedule `limit` clamp `200 -> 500`, excluded legacy `YYYY-01-01` year-only TBA placeholders from seasonal schedule queries, and fixed `infer_origin_country` so Chinese-original titles (`CN`) are no longer misclassified as `JP`.
+
+---
+
 ## Local SQLite Registry Mirror (`MirroredRegistryStore`) & Single-Hop `workMembers` *(Implemented & Verified)*
 
 > **Status**: Implemented in `src/db/mirrored_registry.rs`, `src/db/registry.rs`, `src/db/postgres_registry.rs`, `src/db/archive.rs`, `src/models.rs`, `src/service.rs`, `src/config.rs`, `src/api.rs`, and `src/main.rs`. See [ADR 0010](adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md).
