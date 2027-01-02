@@ -20,8 +20,9 @@ use crate::models::{
     TagCount, VoicedCharacterEdge, Work, WorkMember, WorkRelationSummary, WorkSummary,
 };
 use crate::schedule::{
-    compute_broadcast_info, matches_schedule_query, reconcile_broadcast_and_episodes,
-    BroadcastComputeInput, NormalizedScheduleQuery, ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
+    compute_broadcast_info, looks_like_chinese_original_title, matches_schedule_query,
+    reconcile_broadcast_and_episodes, BroadcastComputeInput, NormalizedScheduleQuery,
+    ScheduleMatchMeta, DEFAULT_SEASON_CUTOFF_DAY,
 };
 
 pub const ARCHIVE_SCHEMA_VERSION: &str = "3";
@@ -1976,6 +1977,13 @@ impl ArchiveDb {
                 };
                 let air_date: Option<String> = r.get(8)?;
                 let total_episodes: Option<i64> = r.get(9)?;
+                let orig_name: String = r.get(4)?;
+                let zh_name: Option<String> = r.get(5)?;
+                if info.origin_country == "JP"
+                    && looks_like_chinese_original_title(&orig_name, zh_name.as_deref())
+                {
+                    info.origin_country = "CN".to_string();
+                }
                 reconcile_broadcast_and_episodes(
                     Some(&mut info),
                     &format,
@@ -1990,8 +1998,8 @@ impl ArchiveDb {
                     media_type: r.get(2)?,
                     format: format.clone(),
                     names: LocalizedNames {
-                        original: r.get(4)?,
-                        zh: r.get(5)?,
+                        original: orig_name,
+                        zh: zh_name,
                         en: r.get(6)?,
                         aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
                     },

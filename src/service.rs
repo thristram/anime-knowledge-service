@@ -29,8 +29,8 @@ use crate::providers::matcher::{match_mal_for_subject, match_tmdb_for_subject};
 use crate::providers::tmdb::TmdbLiveClient;
 use crate::schedule::{
     compute_broadcast_info, current_season, date_window_for_seasons, is_legacy_year_only_tba,
-    matches_schedule_query, next_season, normalize_schedule_query,
-    reconcile_broadcast_and_episodes, BroadcastComputeInput,
+    looks_like_chinese_original_title, matches_schedule_query, next_season,
+    normalize_schedule_query, reconcile_broadcast_and_episodes, BroadcastComputeInput,
 };
 use crate::snapshot::manager::SnapshotManager;
 
@@ -2255,7 +2255,15 @@ impl AksService {
 
         let mut overlay_used = false;
         let mut overlay_only_ids: Vec<String> = Vec::new();
-        for ov in overlay_entries {
+        for mut ov in overlay_entries {
+            if ov.broadcast.origin_country == "JP"
+                && looks_like_chinese_original_title(
+                    &ov.subject.names.original,
+                    ov.subject.names.zh.as_deref(),
+                )
+            {
+                ov.broadcast.origin_country = "CN".to_string();
+            }
             if let Some(match_meta) =
                 matches_schedule_query(&ov.broadcast, &ov.subject.format, ov.nsfw, &q)
             {

@@ -209,6 +209,33 @@ fn contains_kana(text: &str) -> bool {
     })
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}'))
+}
+
+/// Detects Chinese-original titles (e.g. `永生 第六季`, `雪王来了！`, `万圣街 特别篇`)
+/// when Bangumi `/calendar` or archive lacks explicit country tags.
+pub fn looks_like_chinese_original_title(name: &str, name_cn: Option<&str>) -> bool {
+    let orig = name.trim();
+    if orig.is_empty() || contains_kana(orig) || !contains_cjk(orig) {
+        return false;
+    }
+    if (orig.contains('第') && (orig.contains('季') || orig.contains('部')))
+        || orig.contains("剧场版")
+        || orig.contains("特别篇")
+        || orig.contains('了')
+        || orig.contains('的')
+    {
+        return true;
+    }
+    if let Some(cn) = name_cn.map(str::trim).filter(|s| !s.is_empty()) {
+        if orig == cn {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_tag(tags: &[TagCount], needle: &str) -> bool {
     tags.iter().any(|t| {
         let name = t.name.trim();
@@ -251,7 +278,21 @@ pub fn infer_origin_country(
     }
 
     // Explicit non-JP tags take priority to prevent CN/US/KR shows with Japanese dubs slipping in.
-    for cn_tag in ["国产", "国创", "国漫", "中国动画", "国产动画"] {
+    for cn_tag in [
+        "国产",
+        "国创",
+        "国漫",
+        "中国动画",
+        "国产动画",
+        "中国大陆",
+        "中国",
+        "玄幻",
+        "修仙",
+        "网文改",
+        "腾讯视频",
+        "优酷",
+        "爱奇艺",
+    ] {
         if has_tag(tags, cn_tag) {
             return "CN".to_string();
         }
@@ -265,8 +306,9 @@ pub fn infer_origin_country(
         }
     }
 
-    // Strong JP signals
-    let jp_tag = has_tag(tags, "日本动画") || has_tag(tags, "日本") || has_tag(tags, "TV");
+    // Strong JP signals (note: "TV" tag and Bangumi /calendar weekday apply to CN donghua too,
+    // so do NOT treat them as JP before checking Chinese-original titles!).
+    let jp_tag = has_tag(tags, "日本动画") || has_tag(tags, "日本");
     let jp_station = tv_station
         .map(|s| {
             let u = s.to_ascii_uppercase();
@@ -285,15 +327,15 @@ pub fn infer_origin_country(
             .any(|k| u.contains(k) || s.contains(k))
         })
         .unwrap_or(false);
-    let kana_in_title = contains_kana(name) || name_cn.map(contains_kana).unwrap_or(false);
+    let kana_in_title = contains_kana(name);
 
-    if kana_in_title || jp_station || has_jp_weekday {
+    if kana_in_title || jp_station || jp_tag {
         return "JP".to_string();
     }
-    if has_tag(tags, "中国") {
+    if looks_like_chinese_original_title(name, name_cn) {
         return "CN".to_string();
     }
-    if jp_tag {
+    if has_jp_weekday {
         return "JP".to_string();
     }
     "UNKNOWN".to_string()
@@ -427,10 +469,19 @@ pub fn compute_dynamic_is_ongoing(
         return false;
     }
 
-    // Unbounded long-runner (total_episodes == None): require a recent or future episode signal
-    // so historical antiques with missing Bangumi metadata are never stuck as ongoing forever.
+    // Unbounded long-runner (total_episodes == None): require BOTH a recent/future episode signal
+    // AND at least 1 year of run history so newly debuted single-cour shows with missing `eps`
+    // (e.g. Monogatari 2026-12-31) are never falsely flagged as long-running `is_ongoing`.
     if let Some(sig) = latest_signal {
-        return sig >= today - Duration::days(ONGOING_LONG_RUNNER_GRACE_DAYS);
+        let old_enough = match parsed_start {
+            Some(PartialDate::Full(sd)) => (today - sd).num_days() >= 365,
+            Some(PartialDate::YearMonth(y, m)) => {
+                (today.year() - y) * 12 + (today.month() as i32 - m as i32) >= 12
+            }
+            Some(PartialDate::Year(y)) => today.year() - y >= 1,
+            None => false,
+        };
+        return old_enough && sig >= today - Duration::days(ONGOING_LONG_RUNNER_GRACE_DAYS);
     }
     false
 }
@@ -676,6 +727,17 @@ pub fn reconcile_broadcast_and_episodes(
             }
         } else {
             b.schedule_tags.retain(|t| t != "ONGOING");
+        }
+        // Guard against Bangumi sentinel dates (e.g. 9999-12-31) marking finite <60-ep series as LONG_RUNNING.
+        if let Some(eps) = total_episodes.filter(|&n| n > 0 && n < 60) {
+            if b.run_type == "LONG_RUNNING" {
+                b.run_type = if eps >= 16 {
+                    "MULTI_COUR".to_string()
+                } else {
+                    "SINGLE_COUR".to_string()
+                };
+                b.schedule_tags.retain(|t| t != "LONG_RUNNING");
+            }
         }
         b.air_status = Some(status.to_string());
     }
@@ -959,7 +1021,7 @@ pub fn normalize_schedule_query(
         include_nsfw: req.include_nsfw,
         group_by,
         sort_by,
-        limit: req.limit.clamp(1, 200),
+        limit: req.limit.clamp(1, 500),
         offset: req.offset,
     }
 }
@@ -1528,5 +1590,32 @@ mod tests {
             None,
             today
         ));
+
+        // Chinese-original titles without explicit tags (e.g. Bangumi /calendar overlay) -> CN, not JP
+        assert_eq!(
+            infer_origin_country("永生 第六季", Some("永生 第六季"), &[], None, None, true),
+            "CN"
+        );
+        assert_eq!(
+            infer_origin_country("雪王来了！", Some("雪王来了！"), &[], None, None, true),
+            "CN"
+        );
+        // Brand-new show with missing total_episodes (e.g. Monogatari 2026-12-31) -> NOT is_ongoing
+        let mut mono_b = BroadcastInfo {
+            end_date: Some("2027-03-18".to_string()),
+            run_type: "SINGLE_COUR".to_string(),
+            is_ongoing: false,
+            ..Default::default()
+        };
+        reconcile_broadcast_and_episodes(
+            Some(&mut mono_b),
+            "TV",
+            Some("2026-12-31"),
+            None,
+            None,
+            today,
+        );
+        assert!(!mono_b.is_ongoing);
+        assert_eq!(mono_b.air_status.as_deref(), Some("AIRING"));
     }
 }
