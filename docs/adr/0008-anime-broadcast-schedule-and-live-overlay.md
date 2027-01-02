@@ -37,6 +37,11 @@ Previously, `AnimeReactDownloadHelper` computed `xxxx年x月新番` client-side 
 
 5. **Zero-wait `live_schedule_overlay` (eliminates 7-day lag without live query latency)**:
    - User schedule queries **never** call Bangumi Live or TMDB directly.
-   - A lightweight background sync (`aks schedule sync`, `POST /v1/admin/schedule/sync`, or `SCHEDULE_SYNC_INTERVAL_SECONDS=21600`) makes 2 HTTP calls (`GET /calendar` + `POST /v0/search/subjects` air-date window for current + next season) and batch-upserts into `registry.live_schedule_overlay` (SQLite or Neon Postgres `UNNEST` in 1 round-trip).
-   - Schedule queries merge local `archive.db` + `live_schedule_overlay` + `external_refs` (`MANUAL_PINNED`) in ~100 ms, exposing `overlaySyncedAt` and `meta.freshness`.
+   - A lightweight background sync (`aks schedule sync`, `POST /v1/admin/schedule/sync`, or `SCHEDULE_SYNC_INTERVAL_SECONDS=21600`) calls `GET /calendar` + paginated `POST /v0/search/subjects` (`sort=match`, 20/page up to 240 items covering current + next season with Bangumi official `meta_tags`), enriches any remaining tagless `/calendar` entries from `archive.db` or `/v0/subjects/{id}` `meta_tags`, and batch-upserts into `registry.live_schedule_overlay` (SQLite or Neon Postgres `UNNEST` in 1 round-trip).
+   - Schedule queries merge local `archive.db` + `live_schedule_overlay` + `external_refs` (`MANUAL_PINNED`) in `< 10 ms` (local SQLite mirror), exposing `overlaySyncedAt` and `meta.freshness`.
    - TMDB lookups are strictly decoupled from schedule queries (new-season anime render seamlessly with Bangumi data alone).
+
+6. **Strict `meta_tags`-driven `originCountry` (Zero Script/Weekday Guessing — Updated 2027-01-02)**:
+   - Bangumi's official region taxonomy lives in `meta_tags` (e.g. `["TV", "日本"]`, `["TV", "中国"]`, `["欧美"]`, `["韩国"]`). Both offline ingest (`src/ingest/bangumi.rs`) and live Bangumi parsing (`src/providers/bangumi.rs`) preserve `meta_tags` alongside user `tags`.
+   - `infer_origin_country` strictly requires explicit region evidence: `infobox` country hint → `meta_tags`/region `tags` (`CN`/`KR`/`US`/`JP`, with non-JP prioritized to block Japanese-dubbed foreign shows) → explicit Japanese TV station (`TOKYO MX`, `NHK`, etc.).
+   - Script heuristics (kana/simplified Chinese) and `/calendar` weekday defaults are **intentionally disallowed**: entries with no explicit region metadata remain `"UNKNOWN"` (surfaced under 「其他」 in downstream clients rather than polluting `"JP"`).
