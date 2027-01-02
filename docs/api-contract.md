@@ -61,7 +61,7 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 | `GET /v1/status` | Active snapshot version, source mode, entity counts, capabilities. |
 | `GET /v1/admin/ingest/status` | Active version and last 25 ingest records. |
 | `POST /v1/admin/ingest/trigger` | Body: `{ target?: "all" \| "r2" \| "drop_folder", force?: bool }`. Spawns async ingest job and returns `{ jobId, status: "STARTED", latestVersion }`. |
-| `POST /v1/admin/schedule/sync` | Body: `{ force?: bool }`. Syncs current & next season anime from Bangumi `/calendar` + `/v0/search/subjects` into `live_schedule_overlay` (Tier 3 Admin). Returns `{ skipped, calendarCount, searchWindowCount, upserted, windowStart, windowEnd, syncedAt }`. |
+| `POST /v1/admin/schedule/sync` | Body: `{ force?: bool }`. Syncs current & next season anime from Bangumi `/calendar` + paginated `/v0/search/subjects` (`meta_tags`) into `live_schedule_overlay`, plus daily (24h-throttled, 48h TTL) `/v0/episodes` refresh into `live_episodes` (Tier 3 Admin). Returns `{ skipped, calendarCount, searchWindowCount, upserted, episodesRefreshed, windowStart, windowEnd, syncedAt }`. |
 | `POST /v1/admin/registry/sync` | Tier 3 Admin. Triggers an immediate full Neon Postgres → local SQLite mirror sync (`MirroredRegistryStore`). Returns `{ backend, synced, stats: MirrorSyncStats? }`. |
 
 ### Search & Entities
@@ -72,8 +72,8 @@ Status codes: `400 BAD_REQUEST`, `401 UNAUTHORIZED`, `404 NOT_FOUND`, `409 CONFL
 | `GET /v1/works/{workId}` | Path `workId` | `Work` (checks `registry` manual override first, then precomputed `archive_works`) |
 | `PUT /v1/works/{workId}` | `{ names?, summary?, firstAirYear?, memberSubjectIds[], canonicalRootSubjectId?, status }` | `Work` (`MANUAL_PINNED` override saved in `registry`) |
 | `POST /v1/works/propose` | `{ subjectIds: string[] (<=20), maxDepth?: 1..2 }` | `{ proposals: [{ provisionalKey, members[], conflicts[], reviewRequired }] }` |
-| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work,workMembers` or `*`), `refresh?` (`auto`\|`live`\|`none`\|`snapshot`) | `Subject` (populates `workId`, `work`, and inline `workMembers` with `externalRefs` when requested) |
-| `POST /v1/subjects/batch` | `{ ids: string[] (<=200), include?: string[], refresh?: "auto"\|"live"\|"none" }` | `{ items: Record<aksId, Subject>, missing: string[], redirects: Record<oldId, newId> }` |
+| `GET /v1/subjects/{subjectId}` | Query `include?` (`episodes,relations,staff,characters,work,workMembers` or `*`), `refresh?` (`auto`\|`live`\|`none`\|`snapshot`) | `Subject` (merges unexpired local `live_schedule_overlay` and `live_episodes` even on `refresh=snapshot`; populates `workId`, `work`, and inline `workMembers` with `externalRefs` when requested) |
+| `POST /v1/subjects/batch` | `{ ids: string[] (<=200), include?: string[], refresh?: "auto"\|"live"\|"none" }` | `{ items: Record<aksId, Subject>, missing: string[], redirects: Record<oldId, newId> }` (merges unexpired local `live_schedule_overlay` and `live_episodes`) |
 | `GET /v1/subjects/{subjectId}/episodes` | Query `types?` (`MAIN,SP,OP,ED,PV,MAD,OTHER`), `refresh?` (`auto`\|`live`\|`none`) | `{ subjectId, total, episodes: Episode[] }` |
 | `GET /v1/episodes/{episodeId}` | Path `episodeId` | `Episode` |
 | `POST /v1/anime/schedule` | `{ years?: int[], seasons?: string[], premiereMonths?: string[], seasonMode?: "AIRING"\|"DEBUT", includeLongRunning?: bool, formats?: string[] (default ["TV"]), originCountries?: string[] (default ["JP"]), weekdays?: int[], includeNsfw?: bool, groupBy?: "NONE"\|"WEEKDAY"\|"SEASON", sortBy?: "AIR_DATE_ASC"\|"AIR_DATE_DESC"\|"SCORE_DESC"\|"RANK_ASC", limit?: 1..500, offset?: int }` (time filters are OR'd; empty defaults to current season; `seasons` queries automatically exclude legacy `YYYY-01-01` year-only TBA placeholders) | `{ seasonCutoffDay, overlaySyncedAt?, appliedFilters, total, items: ScheduleItem[], byWeekday?, bySeason? }` |

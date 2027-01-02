@@ -6,7 +6,7 @@ AKS is designed so that **weekly Bangumi Archive builds run automatically on Git
 
 Workflow file: [`.github/workflows/sync-bangumi-r2.yml`](../.github/workflows/sync-bangumi-r2.yml)
 
-- **Schedule**: Every Monday at `06:00 UTC` (`cron: "0 6 * * 1"`).
+- **Schedule**: Every Wednesday at `02:00 UTC` (`cron: "0 2 * * 3"`), ~5 hours after Bangumi Archive's weekly Tuesday `~21:04 UTC` dump release.
 - **Manual run**: **Actions → Sync Bangumi Archive to R2 → Run workflow**.
 - **What it does**:
   1. Validates `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY` secrets.

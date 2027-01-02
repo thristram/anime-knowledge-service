@@ -1618,8 +1618,21 @@ async fn schedule_api_broadcast_tags_and_live_overlay() {
                     "name": "新作ライブアニメ",
                     "name_cn": "最新未入库新番",
                     "date": "2026-07-03",
+                    "total_episodes": 2,
                     "meta_tags": ["TV", "日本"],
                     "tags": []
+                }))
+            }),
+        )
+        .route(
+            "/v0/episodes",
+            axum::routing::get(|| async {
+                Json(json!({
+                    "total": 2,
+                    "data": [
+                        { "id": 999001, "type": 0, "sort": 1.0, "ep": 1, "name": "Ep 1", "name_cn": "第1集", "airdate": "2026-07-03" },
+                        { "id": 999002, "type": 0, "sort": 2.0, "ep": 2, "name": "Ep 2", "name_cn": "第2集", "airdate": "2026-07-03" }
+                    ]
                 }))
             }),
         );
@@ -1754,6 +1767,24 @@ async fn schedule_api_broadcast_tags_and_live_overlay() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sync_res["upserted"], 1);
+    assert_eq!(sync_res["episodesRefreshed"], 1);
+
+    // 6b. Brand-new overlay subject 59999 hydrates directly via GET /v1/subjects/{id}?include=episodes&refresh=snapshot
+    let s59999_id = aks_subject_id_from_bgm(59999);
+    let (st, s59999) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/v1/subjects/{s59999_id}?include=episodes&refresh=snapshot"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s59999["data"]["totalEpisodes"], 2);
+    assert_eq!(s59999["data"]["mainEpisodeCount"], 2);
+    assert_eq!(s59999["data"]["episodes"].as_array().unwrap().len(), 2);
 
     let (st, july_after) = send_json(
         &app,

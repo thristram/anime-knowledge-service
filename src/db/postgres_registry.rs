@@ -996,6 +996,44 @@ impl RegistryStore for PostgresRegistryStore {
         Ok((out, latest_sync))
     }
 
+    async fn get_schedule_overlay(&self, aks_id: &str) -> Result<Option<ScheduleOverlayEntry>> {
+        let now = Utc::now().to_rfc3339();
+        let json_opt: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM live_schedule_overlay WHERE aks_id = $1 AND expires_at > $2",
+        )
+        .bind(aks_id)
+        .bind(&now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(json_opt.and_then(|j| serde_json::from_str::<ScheduleOverlayEntry>(&j).ok()))
+    }
+
+    async fn get_schedule_overlay_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, ScheduleOverlayEntry>> {
+        if aks_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT aks_id, payload_json
+             FROM live_schedule_overlay
+             WHERE aks_id = ANY($1) AND expires_at > $2",
+        )
+        .bind(aks_ids)
+        .bind(&now)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for (aks_id, json) in rows {
+            if let Ok(entry) = serde_json::from_str::<ScheduleOverlayEntry>(&json) {
+                out.insert(aks_id, entry);
+            }
+        }
+        Ok(out)
+    }
+
     async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>> {
         let val: Option<Option<String>> =
             sqlx::query_scalar("SELECT MAX(synced_at) FROM live_schedule_overlay")

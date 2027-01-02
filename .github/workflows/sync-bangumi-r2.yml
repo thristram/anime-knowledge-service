@@ -2,8 +2,8 @@ name: Sync Bangumi Archive to R2
 
 on:
   schedule:
-    # Weekly every Monday at 06:00 UTC
-    - cron: "0 6 * * 1"
+    # Weekly every Wednesday at 02:00 UTC (~5 hours after Bangumi Archive's Tuesday ~21:04 UTC dump)
+    - cron: "0 2 * * 3"
   workflow_dispatch:
     inputs:
       force:

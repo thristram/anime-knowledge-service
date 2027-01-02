@@ -575,7 +575,7 @@ impl AksService {
         let want_eps = want("episodes");
 
         // Single parallel round-trip against RegistryStore (critical for remote Postgres).
-        let (redirect_res, live_subj_res, work_id_res, reg_refs_res, live_eps_res) = tokio::join!(
+        let (redirect_res, live_subj_res, work_id_res, reg_refs_res, live_eps_res, overlay_res) = tokio::join!(
             self.registry.resolve_redirect(raw_id),
             self.registry.get_live_subject(raw_id),
             self.registry.get_work_id_for_subject(raw_id),
@@ -587,6 +587,7 @@ impl AksService {
                     Ok(None)
                 }
             },
+            self.registry.get_schedule_overlay(raw_id),
         );
 
         let (subject_id, redirected_from) = match redirect_res {
@@ -594,33 +595,37 @@ impl AksService {
             _ => (raw_id.to_string(), None),
         };
 
-        let (cached_live, reg_work_id, reg_refs, cached_eps) = if redirected_from.is_some() {
-            let (ls, wid, refs, eps) = tokio::join!(
-                self.registry.get_live_subject(&subject_id),
-                self.registry.get_work_id_for_subject(&subject_id),
-                self.registry.get_external_refs(&subject_id),
-                async {
-                    if want_eps {
-                        self.registry.get_live_episodes(&subject_id).await
-                    } else {
-                        Ok(None)
-                    }
-                },
-            );
-            (
-                ls.ok().flatten(),
-                wid.ok().flatten(),
-                refs.unwrap_or_default(),
-                eps.ok().flatten(),
-            )
-        } else {
-            (
-                live_subj_res.ok().flatten(),
-                work_id_res.ok().flatten(),
-                reg_refs_res.unwrap_or_default(),
-                live_eps_res.ok().flatten(),
-            )
-        };
+        let (cached_live, reg_work_id, reg_refs, cached_eps, cached_overlay) =
+            if redirected_from.is_some() {
+                let (ls, wid, refs, eps, ov) = tokio::join!(
+                    self.registry.get_live_subject(&subject_id),
+                    self.registry.get_work_id_for_subject(&subject_id),
+                    self.registry.get_external_refs(&subject_id),
+                    async {
+                        if want_eps {
+                            self.registry.get_live_episodes(&subject_id).await
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                    self.registry.get_schedule_overlay(&subject_id),
+                );
+                (
+                    ls.ok().flatten(),
+                    wid.ok().flatten(),
+                    refs.unwrap_or_default(),
+                    eps.ok().flatten(),
+                    ov.ok().flatten(),
+                )
+            } else {
+                (
+                    live_subj_res.ok().flatten(),
+                    work_id_res.ok().flatten(),
+                    reg_refs_res.unwrap_or_default(),
+                    live_eps_res.ok().flatten(),
+                    overlay_res.ok().flatten(),
+                )
+            };
 
         let archive_raw = match &archive {
             Some(arc) => arc.get_subject_by_aks_id(&subject_id)?,
@@ -700,21 +705,38 @@ impl AksService {
                 (s, Some(raw.bgm_id))
             }
             None => {
-                let Some(entry) = cached_live else {
+                if let Some(entry) = cached_live {
+                    freshness = Freshness::CachedLive;
+                    let bgm_id = entry
+                        .value
+                        .external_refs
+                        .iter()
+                        .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                        .and_then(|r| r.external_id.parse::<i64>().ok());
+                    (entry.value, bgm_id)
+                } else if let Some(ov) = cached_overlay.as_ref() {
+                    freshness = Freshness::CachedLive;
+                    let s = subject_from_schedule_overlay(ov);
+                    let bgm_id = s
+                        .external_refs
+                        .iter()
+                        .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                        .and_then(|r| r.external_id.parse::<i64>().ok());
+                    (s, bgm_id)
+                } else {
                     return Err(AksError::NotFound(format!(
                         "Subject '{subject_id}' not found"
                     )));
-                };
-                freshness = Freshness::CachedLive;
-                let bgm_id = entry
-                    .value
-                    .external_refs
-                    .iter()
-                    .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
-                    .and_then(|r| r.external_id.parse::<i64>().ok());
-                (entry.value, bgm_id)
+                }
             }
         };
+
+        if let Some(ov) = &cached_overlay {
+            apply_schedule_overlay_to_subject(&mut subject, ov);
+            if matches!(freshness, Freshness::Snapshot) {
+                freshness = Freshness::CachedLive;
+            }
+        }
 
         // Live refresh images when missing or forced.
         let need_images = subject.images.is_none();
@@ -772,12 +794,14 @@ impl AksService {
                 Some(arc) => arc.get_episodes_for_subject(&subject_id, &[])?,
                 None => Vec::new(),
             };
+            // Always prefer unexpired non-empty locally-cached `live_episodes` (even on `refresh=snapshot`
+            // and even when episode count shrinks, e.g. 12 placeholder eps corrected to 2 real eps).
             if let Some(entry) = &cached_eps {
-                if (episodes.is_empty() || refresh.eq_ignore_ascii_case("auto"))
-                    && !entry.is_expired()
-                    && entry.value.len() >= episodes.len()
-                {
+                if !entry.is_expired() && !entry.value.is_empty() {
                     episodes = entry.value.clone();
+                    if matches!(freshness, Freshness::Snapshot) {
+                        freshness = Freshness::CachedLive;
+                    }
                 }
             }
             let need_live_eps = refresh.eq_ignore_ascii_case("live")
@@ -932,12 +956,19 @@ impl AksService {
         } else {
             empty_eps.as_slice()
         };
-        let (mut live_subj_map, mut work_id_map, mut ext_refs_map, mut live_eps_map) = tokio::try_join!(
+        let (
+            mut live_subj_map,
+            mut work_id_map,
+            mut ext_refs_map,
+            mut live_eps_map,
+            mut overlay_map,
+        ) = tokio::try_join!(
             self.registry.get_live_subjects_batch(&canonical_ids),
             self.registry
                 .get_work_ids_for_subjects_batch(&canonical_ids),
             self.registry.get_external_refs_batch(&canonical_ids),
             self.registry.get_live_episodes_batch(eps_lookup_ids),
+            self.registry.get_schedule_overlay_batch(&canonical_ids),
         )?;
 
         let mut items: HashMap<String, Subject> = HashMap::with_capacity(canonical_ids.len());
@@ -962,6 +993,7 @@ impl AksService {
 
         for subject_id in canonical_ids {
             let cached_live = live_subj_map.remove(&subject_id);
+            let cached_overlay = overlay_map.remove(&subject_id);
             let arc_raw = match &archive {
                 Some(arc) => arc.get_subject_by_aks_id(&subject_id)?,
                 None => None,
@@ -1029,19 +1061,32 @@ impl AksService {
                     (s, Some(raw.bgm_id))
                 }
                 None => {
-                    let Some(entry) = cached_live else {
+                    if let Some(entry) = cached_live {
+                        let bgm_id = entry
+                            .value
+                            .external_refs
+                            .iter()
+                            .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                            .and_then(|r| r.external_id.parse::<i64>().ok());
+                        (entry.value, bgm_id)
+                    } else if let Some(ov) = cached_overlay.as_ref() {
+                        let s = subject_from_schedule_overlay(ov);
+                        let bgm_id = s
+                            .external_refs
+                            .iter()
+                            .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                            .and_then(|r| r.external_id.parse::<i64>().ok());
+                        (s, bgm_id)
+                    } else {
                         missing.push(subject_id);
                         continue;
-                    };
-                    let bgm_id = entry
-                        .value
-                        .external_refs
-                        .iter()
-                        .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
-                        .and_then(|r| r.external_id.parse::<i64>().ok());
-                    (entry.value, bgm_id)
+                    }
                 }
             };
+
+            if let Some(ov) = &cached_overlay {
+                apply_schedule_overlay_to_subject(&mut subject, ov);
+            }
 
             let reg_refs = ext_refs_map.remove(&subject_id).unwrap_or_default();
             subject.external_refs = Self::merge_external_refs(subject.external_refs, reg_refs);
@@ -1052,7 +1097,7 @@ impl AksService {
                     None => Vec::new(),
                 };
                 if let Some(entry) = live_eps_map.remove(&subject_id) {
-                    if eps.is_empty() && !entry.is_expired() {
+                    if !entry.is_expired() && !entry.value.is_empty() {
                         eps = entry.value;
                     }
                 }
@@ -1161,10 +1206,7 @@ impl AksService {
             None => Vec::new(),
         };
         if let Some(entry) = &cached_eps {
-            if (episodes.is_empty() || refresh.eq_ignore_ascii_case("auto"))
-                && !entry.is_expired()
-                && entry.value.len() >= episodes.len()
-            {
+            if !entry.is_expired() && !entry.value.is_empty() {
                 episodes = entry
                     .value
                     .iter()
@@ -2533,6 +2575,7 @@ impl AksService {
                             calendar_count: 0,
                             search_window_count: 0,
                             upserted: 0,
+                            episodes_refreshed: 0,
                             window_start,
                             window_end,
                             synced_at: last,
@@ -2708,15 +2751,179 @@ impl AksService {
             .upsert_schedule_overlay_batch(&entries)
             .await?;
 
+        // Daily (24h-throttled) background refresh of `/v0/episodes` into `live_episodes`
+        // (48h TTL, persisted to Neon + local SQLite mirror) for current + upcoming season anime
+        // so episode counts, titles, and schedule changes stay fresh between weekly snapshots.
+        const DAILY_EPISODE_REFRESH_SECS: i64 = 86_400;
+        const LIVE_EPISODES_TTL_SECS: i64 = 48 * 3_600;
+        const MAX_EPISODE_REFRESH_PER_RUN: usize = 200;
+
+        let overlay_subject_ids: Vec<String> =
+            entries.iter().map(|e| e.subject.id.clone()).collect();
+        let existing_eps_map = self
+            .registry
+            .get_live_episodes_batch(&overlay_subject_ids)
+            .await
+            .unwrap_or_default();
+
+        let mut ep_refresh_targets: Vec<(String, i64)> = Vec::new();
+        for entry in &entries {
+            if ep_refresh_targets.len() >= MAX_EPISODE_REFRESH_PER_RUN {
+                break;
+            }
+            let Some(bgm_id) = entry
+                .subject
+                .external_refs
+                .iter()
+                .find(|r| r.provider == "bangumi" && r.entity_type == "subject")
+                .and_then(|r| r.external_id.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let fresh_within_24h = existing_eps_map
+                .get(&entry.subject.id)
+                .map(|cached| {
+                    if cached.is_expired() || cached.value.is_empty() {
+                        return false;
+                    }
+                    let age_ok = chrono::DateTime::parse_from_rfc3339(&cached.fetched_at)
+                        .map(|dt| {
+                            (now - dt.with_timezone(&Utc)).num_seconds()
+                                < DAILY_EPISODE_REFRESH_SECS
+                        })
+                        .unwrap_or(false);
+                    // Even within 24h, refresh immediately if overlay totalEpisodes changed.
+                    let count_matches = match entry.subject.total_episodes {
+                        Some(exp) if exp > 0 => {
+                            let main_cnt = cached
+                                .value
+                                .iter()
+                                .filter(|e| e.episode_type.eq_ignore_ascii_case("MAIN"))
+                                .count() as i64;
+                            main_cnt == exp
+                        }
+                        _ => true,
+                    };
+                    age_ok && count_matches
+                })
+                .unwrap_or(false);
+
+            if !fresh_within_24h {
+                ep_refresh_targets.push((entry.subject.id.clone(), bgm_id));
+            }
+        }
+
+        let mut episodes_refreshed = 0usize;
+        for (aks_id, bgm_id) in ep_refresh_targets {
+            if let Some(live_eps) = self.bgm.get_episodes(bgm_id).await {
+                if !live_eps.is_empty()
+                    && self
+                        .registry
+                        .put_live_episodes(&aks_id, &live_eps, LIVE_EPISODES_TTL_SECS)
+                        .await
+                        .is_ok()
+                {
+                    episodes_refreshed += 1;
+                }
+            }
+        }
+
         Ok(ScheduleSyncResponse {
             skipped: false,
             calendar_count,
             search_window_count,
             upserted,
+            episodes_refreshed,
             window_start,
             window_end,
             synced_at: now_str,
         })
+    }
+}
+
+fn subject_from_schedule_overlay(ov: &ScheduleOverlayEntry) -> Subject {
+    Subject {
+        id: ov.subject.id.clone(),
+        work_id: ov.subject.work_id.clone(),
+        media_type: ov.subject.media_type.clone(),
+        format: ov.subject.format.clone(),
+        names: ov.subject.names.clone(),
+        air_date: ov.subject.air_date.clone(),
+        total_episodes: ov.subject.total_episodes,
+        main_episode_count: None,
+        aired_episode_count: None,
+        duration: None,
+        score: ov.subject.score,
+        rank: ov.subject.rank,
+        nsfw: ov.nsfw,
+        summary: None,
+        tags: Vec::new(),
+        images: ov.subject.images.clone(),
+        official_website: None,
+        external_refs: ov.subject.external_refs.clone(),
+        episodes: None,
+        relations: None,
+        staff: None,
+        characters: None,
+        work: None,
+        work_members: None,
+        broadcast: Some(ov.broadcast.clone()),
+    }
+}
+
+fn apply_schedule_overlay_to_subject(subject: &mut Subject, ov: &ScheduleOverlayEntry) {
+    if ov.subject.total_episodes.is_some() {
+        subject.total_episodes = ov.subject.total_episodes;
+    }
+    if ov.subject.air_date.is_some() {
+        subject.air_date = ov.subject.air_date.clone();
+    }
+    if ov.subject.score.is_some() {
+        subject.score = ov.subject.score;
+    }
+    if ov.subject.rank.is_some() {
+        subject.rank = ov.subject.rank;
+    }
+    if subject.images.is_none() && ov.subject.images.is_some() {
+        subject.images = ov.subject.images.clone();
+    }
+    if subject.names.zh.is_none() && ov.subject.names.zh.is_some() {
+        subject.names.zh = ov.subject.names.zh.clone();
+    }
+    match subject.broadcast.as_mut() {
+        Some(existing_b) => {
+            if ov.broadcast.origin_country != "UNKNOWN" {
+                existing_b.origin_country = ov.broadcast.origin_country.clone();
+            }
+            if ov.broadcast.broadcast_weekday.is_some() {
+                existing_b.broadcast_weekday = ov.broadcast.broadcast_weekday;
+            }
+            if ov.broadcast.debut_season.is_some() {
+                existing_b.debut_season = ov.broadcast.debut_season.clone();
+            }
+            if ov.broadcast.premiere_month.is_some() {
+                existing_b.premiere_month = ov.broadcast.premiere_month.clone();
+            }
+            if ov.broadcast.end_date.is_some() {
+                existing_b.end_date = ov.broadcast.end_date.clone();
+            }
+            if ov.broadcast.end_season.is_some() {
+                existing_b.end_season = ov.broadcast.end_season.clone();
+            }
+            if ov.broadcast.run_type != "UNKNOWN" {
+                existing_b.run_type = ov.broadcast.run_type.clone();
+            }
+            if !ov.broadcast.airing_seasons.is_empty() {
+                existing_b.airing_seasons = ov.broadcast.airing_seasons.clone();
+                existing_b.airing_seasons_truncated = ov.broadcast.airing_seasons_truncated;
+            }
+            if ov.broadcast.cour_count.is_some() {
+                existing_b.cour_count = ov.broadcast.cour_count;
+            }
+        }
+        None => {
+            subject.broadcast = Some(ov.broadcast.clone());
+        }
     }
 }
 

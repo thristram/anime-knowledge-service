@@ -115,3 +115,4 @@ For a self-contained inline-env YAML (ready to paste into Portainer / Synology C
 | [ADR 0010](docs/adr/0010-local-sqlite-registry-mirror-and-single-hop-work-members.md) | Local SQLite registry mirror (`MirroredRegistryStore`) & single-hop `workMembers` detail hydration |
 | [ADR 0011](docs/adr/0011-sqlite-local-mirror-tradeoffs-and-scaling-playbook.md) | Local SQLite read-replica mirror trade-offs, bottlenecks & high-TPS scaling playbook |
 | [ADR 0012](docs/adr/0012-dynamic-air-status-is-ongoing-and-episode-count-heuristics.md) | Dynamic `airStatus` / `isOngoing` evaluation, `mainEpisodeCount` & date precision heuristics (plus known pitfalls) |
+| [ADR 0013](docs/adr/0013-hot-season-daily-episode-sync-and-wednesday-snapshot-alignment.md) | Hot-season daily `live_episodes` sync, detail/batch overlay merge & Wednesday snapshot alignment |

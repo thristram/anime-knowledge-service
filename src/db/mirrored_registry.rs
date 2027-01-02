@@ -171,6 +171,17 @@ impl RegistryStore for MirroredRegistryStore {
         self.local.list_schedule_overlay().await
     }
 
+    async fn get_schedule_overlay(&self, aks_id: &str) -> Result<Option<ScheduleOverlayEntry>> {
+        self.local.get_schedule_overlay(aks_id).await
+    }
+
+    async fn get_schedule_overlay_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, ScheduleOverlayEntry>> {
+        self.local.get_schedule_overlay_batch(aks_ids).await
+    }
+
     async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>> {
         self.local.get_schedule_overlay_last_sync().await
     }

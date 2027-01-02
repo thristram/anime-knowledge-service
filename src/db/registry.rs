@@ -445,6 +445,19 @@ pub trait RegistryStore: Send + Sync {
         entries: &[ScheduleOverlayEntry],
     ) -> Result<usize>;
     async fn list_schedule_overlay(&self) -> Result<(Vec<ScheduleOverlayEntry>, Option<String>)>;
+    async fn get_schedule_overlay(&self, aks_id: &str) -> Result<Option<ScheduleOverlayEntry>>;
+    async fn get_schedule_overlay_batch(
+        &self,
+        aks_ids: &[String],
+    ) -> Result<HashMap<String, ScheduleOverlayEntry>> {
+        let mut out = HashMap::new();
+        for id in aks_ids {
+            if let Some(entry) = self.get_schedule_overlay(id).await? {
+                out.insert(id.clone(), entry);
+            }
+        }
+        Ok(out)
+    }
     async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>>;
 
     /// Export full registry snapshot (curated + non-expired caches + schedule overlay) for local SQLite mirroring.
@@ -1166,6 +1179,19 @@ impl RegistryStore for SqliteRegistryStore {
             }
         }
         Ok((out, latest_sync))
+    }
+
+    async fn get_schedule_overlay(&self, aks_id: &str) -> Result<Option<ScheduleOverlayEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let json_opt: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM live_schedule_overlay WHERE aks_id = ?1 AND expires_at > ?2",
+                params![aks_id, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json_opt.and_then(|j| serde_json::from_str::<ScheduleOverlayEntry>(&j).ok()))
     }
 
     async fn get_schedule_overlay_last_sync(&self) -> Result<Option<String>> {

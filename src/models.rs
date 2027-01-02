@@ -904,6 +904,8 @@ pub struct ScheduleSyncResponse {
     pub calendar_count: usize,
     pub search_window_count: usize,
     pub upserted: usize,
+    #[serde(default)]
+    pub episodes_refreshed: usize,
     pub window_start: String,
     pub window_end: String,
     pub synced_at: String,

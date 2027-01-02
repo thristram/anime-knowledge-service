@@ -10,7 +10,7 @@
 
 ### FR-2 — Bangumi Archive Ingestion & Retention Policy
 - Ingest from either a local drop-folder (`imports/<version>/READY`), explicit CLI `--input`, or automatic download of the latest `bangumi/Archive` GitHub Release zip (using `GITHUB_TOKEN` when present) plus `Fribb/anime-lists`.
-- Retain **100%** of `subjects` across all 5 media types (`BOOK`, `ANIME`, `MUSIC`, `GAME`, `REAL`), normalized metadata, top 20 tags, parsed infobox fields/aliases, and summary capped at 2,000 chars. Do not store raw `infobox` wiki text or `score_details`.
+- Retain **100%** of `subjects` across all 5 media types (`BOOK`, `ANIME`, `MUSIC`, `GAME`, `REAL`), normalized metadata, top 20 user tags **plus Bangumi official `meta_tags`** (preserving region taxonomy `日本`/`中国`/`欧美`/`韩国`), parsed infobox fields/aliases, and summary capped at 2,000 chars. Do not store raw `infobox` wiki text or `score_details`.
 - Retain **100%** of `episodes` belonging to `ANIME` (`type=2`) and `REAL` (`type=6`); skip `MUSIC` (`type=3`) CD tracks and book chapters.
 - Retain **100%** of `persons`, `characters`, and all available relation edge tables (`subject_relations`, `subject_persons`, `subject_characters`, and optional `person_characters`) with bidirectional indexes.
 - Decode Bangumi numeric codes using deterministic code tables; represent unknown codes as `UNKNOWN_<code>`.
@@ -56,7 +56,10 @@
 - Persist precomputed `anime_schedule_meta` in Archive Schema v3 (with automatic on-the-fly fallback for v2 snapshots).
 - Provide `POST /v1/anime/schedule`, `GET /v1/anime/schedule`, and read-only MCP `aks_get_anime_schedule` supporting union (OR) queries across `years[]`, `seasons[]`, and `premiereMonths[]`, intersected with `formats` (default `["TV"]`), `originCountries` (default `["JP"]`), `weekdays`, `includeNsfw` (`false`), and `includeLongRunning` (`false`).
 - Support `seasonMode` (`"AIRING"` default returning cross-season continuations with contextual `isContinuing: true`, or `"DEBUT"`), and `groupBy` (`"NONE"`, `"WEEKDAY"`, `"SEASON"`).
-- Maintain a lightweight `live_schedule_overlay` table in `RegistryStore` (SQLite + Postgres), synced out-of-band from Bangumi `/calendar` + `/v0/search/subjects` via `POST /v1/admin/schedule/sync`, `aks schedule sync`, or `SCHEDULE_SYNC_INTERVAL_SECONDS`. Schedule queries MUST never block on live Bangumi or TMDB calls.
+- Maintain a lightweight `live_schedule_overlay` table in `RegistryStore` (SQLite + Neon Postgres, mirrored locally) synced out-of-band from Bangumi `/calendar` + paginated `/v0/search/subjects` (`sort=match`, with official `meta_tags`) via `POST /v1/admin/schedule/sync`, `aks schedule sync`, or `SCHEDULE_SYNC_INTERVAL_SECONDS`, plus daily (24h-throttled, 48h TTL) background `live_episodes` sync for hot current/upcoming season anime.
+- Merge unexpired local `live_schedule_overlay` and non-empty `live_episodes` into `GET /v1/subjects/{id}`, `POST /v1/subjects/batch`, and `GET /v1/subjects/{id}/episodes` (including downward episode-count corrections such as `12 -> 2` even on `refresh=snapshot`). User read queries MUST never block on live Bangumi or TMDB calls.
+- Classify `originCountry` strictly from explicit metadata (`infobox` country hint, Bangumi `meta_tags`/region `tags`, or explicit Japanese TV station); untagged entries return `"UNKNOWN"` rather than being guessed as `"JP"`.
+- Align weekly GitHub Actions R2 snapshot builds to Wednesday `02:00 UTC` (`0 2 * * 3`), shortly after Bangumi Archive's Tuesday `~21:04 UTC` dump release.
 
 ## Non-Functional Requirements
 

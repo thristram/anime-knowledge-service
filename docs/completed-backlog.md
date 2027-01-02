@@ -4,6 +4,17 @@ Completed backlog items moved out of [`backlog.md`](backlog.md) to keep the acti
 
 ---
 
+## Hot-Season Daily `live_episodes` Sync, Detail/Batch Overlay Merge & Wednesday R2 Snapshot Alignment *(Implemented & Verified)*
+
+> **Status**: Implemented in `.github/workflows/sync-bangumi-r2.yml`, `src/db/registry.rs`, `src/db/postgres_registry.rs`, `src/db/mirrored_registry.rs`, `src/models.rs`, `src/service.rs`, and `tests/aks_integration.rs`. See [ADR 0013](adr/0013-hot-season-daily-episode-sync-and-wednesday-snapshot-alignment.md).
+
+- Realigned weekly GitHub Actions `Sync Bangumi Archive to R2` cron from Monday `06:00 UTC` to Wednesday `02:00 UTC` (`0 2 * * 3`), ~5 hours after Bangumi Archive's Tuesday `~21:04 UTC` release.
+- Added `RegistryStore::get_schedule_overlay` & `get_schedule_overlay_batch` and merged unexpired local `live_schedule_overlay` metadata into `GET /v1/subjects/{id}` and `POST /v1/subjects/batch` (including direct hydration for brand-new seasonal subjects not yet in `archive.db`).
+- Added daily 24h-throttled background `/v0/episodes` sync into Neon + local SQLite `live_episodes` (`48h` TTL, immediate refresh on `totalEpisodes` mismatch) inside `sync_schedule_overlay`, exposing `episodesRefreshed` on `ScheduleSyncResponse`.
+- Updated `get_subject`, `batch_subjects`, and `get_subject_episodes` to always prefer unexpired non-empty locally cached `live_episodes` over stale `archive.db` placeholders (even on `refresh=snapshot` and when episode counts shrink, e.g. `12 -> 2`).
+
+---
+
 ## Dynamic `airStatus`/`isOngoing`, Partial Date Precision, True `RANK_ASC` & Schedule Hygiene *(Implemented & Verified Live on OCI)*
 
 > **Status**: Implemented in `src/schedule.rs`, `src/bangumi/infobox.rs`, `src/db/archive.rs`, `src/models.rs`, and `src/service.rs`. Verified live on OCI (`22` unit tests + `5` integration tests passing). See [ADR 0011](adr/0011-sqlite-local-mirror-tradeoffs-and-scaling-playbook.md) and [ADR 0012](adr/0012-dynamic-air-status-is-ongoing-and-episode-count-heuristics.md).
